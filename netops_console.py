@@ -15572,6 +15572,7 @@ border:1px solid transparent;cursor:pointer}
 .dgrp{border-radius:10px;overflow:hidden;background:var(--panel2);border:1px solid var(--line)}
 .dghead{display:flex;align-items:center;gap:8px;padding:5px 10px 5px 12px;font-size:13.5px;background:var(--dc);color:var(--dt);cursor:pointer;font-weight:700;user-select:none}
 .dghead .dgname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dghead .dgvi{flex:none;width:22px;height:22px;border-radius:6px;background:var(--dt);color:var(--dc);display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:800;letter-spacing:0;line-height:1;margin-left:-4px}
 .dghead .dgbad{background:#fff;color:#d93025;font-size:11px;font-weight:800;border-radius:9px;padding:0 6px;line-height:16px}.dghead .dgbad[hidden]{display:none}
 .dghead .dgtag{font-size:10px;font-weight:600;opacity:.85;text-transform:uppercase;letter-spacing:.04em}
 .dghead .dgcar{width:14px;text-align:center;transition:transform .15s}.dgrp.open .dghead .dgcar{transform:rotate(180deg)}
@@ -16421,6 +16422,7 @@ async function flowTrace(){if(!g("ft_dst").trim())return show({ok:false,error:"e
 const DCOL=[["#1a73e8","#fff"],["#188038","#fff"],["#fa903e","#202124"],["#9334e6","#fff"],["#d93025","#fff"],["#007b83","#fff"],
  ["#f9ab00","#202124"],["#d01884","#fff"],["#5f6368","#fff"]];
 const VSHORT={f5:"F5",fortigate:"FortiGate",paloalto:"Palo Alto",cloudflare:"Cloudflare",fortiweb:"FortiWeb",fortiadc:"FortiADC",solarwinds:"SolarWinds"};
+const VINIT={f5:"F5",fortigate:"FG",paloalto:"PA",cloudflare:"CF",fortiweb:"FW",fortiadc:"FA",solarwinds:"SW"};   // badge before the device name
 const MENU={
  f5:[["Vendor advisory","chk:advcfg"],["Health & alarms","mon"],["SSH to device","ssh"],
   ["WAF",[["asm","ASM / Advanced WAF request log"],["chk:secdash","Security dashboard"],["waf","WAF posture"]]],
@@ -16526,6 +16528,7 @@ function renderDevs(){const el=$("#devs");el.innerHTML="";el.classList.remove("m
   w.style.setProperty("--dc",col.c);w.style.setProperty("--dt",col.t);
   const hd=mk("div","dghead");hd.title=(VSHORT[d.vendor]||d.vendor)+" · "+d.host;hd.tabIndex=0;hd.setAttribute("role","button");hd.setAttribute("aria-expanded",open?"true":"false");
   hd.onclick=()=>devClick(d);hd.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();devClick(d)}};
+  const vi=mk("span","dgvi",VINIT[d.vendor]||String(d.vendor||"?").slice(0,2).toUpperCase());vi.setAttribute("aria-hidden","true");hd.appendChild(vi);
   hd.appendChild(mk("span","dgname",d.name));const bd=mk("span","dgbad");bd.dataset.dev=d.name;bd.hidden=true;hd.appendChild(bd);hd.appendChild(mk("span","dgtag",VSHORT[d.vendor]||d.vendor));
   const x=mk("button","dgx","✕");x.title="Disconnect "+d.name;x.setAttribute("aria-label","Disconnect "+d.name);x.onclick=e=>disconnect(d.id,e);hd.appendChild(x);
   hd.appendChild(mk("span","dgcar","⌄"));w.appendChild(hd);
