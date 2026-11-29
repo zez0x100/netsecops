@@ -1523,6 +1523,15 @@ def do_run(b):
                                   result.get("data"))
             if rows:
                 result["data"] = {"virtual_servers": rows}
+        if sess["vendor"] == "f5" and spec["id"] == "certs" and not result.get("ok"):
+            # Some TMOS versions refuse 'sys crypto cert' over REST (HTTP 400 "cert" unexpected argument): the
+            # certificate files list has the same certificates with their expiry.
+            alt = execute(sess, {"path": "/mgmt/tm/sys/file/ssl-cert"})
+            if alt.get("ok"):
+                why = (result.get("data") or {}).get("message") if isinstance(result.get("data"), dict) else ""
+                alt["summary"] = ["This BIG-IP does not list certificates under sys crypto cert (HTTP %s%s); read from "
+                                  "sys file ssl-cert instead." % (result.get("status"), ": " + str(why)[:80] if why else "")]
+                result = alt
         if sess["vendor"] == "f5" and spec["id"] == "certs" and result.get("ok") and isinstance(result.get("data"), dict):
             result["data"] = {"certificates": f5_cert_rows(result["data"].get("items") or [], sess)}
         if sess["vendor"] == "f5" and spec["id"] == "polsearch" and result.get("ok"):
