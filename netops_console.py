@@ -7411,6 +7411,74 @@ def flow_trace_cf(sess, sid, src, host, within):
     return hops, ips, edge
 
 
+def flow_policy_reason(r, names=True):
+    """Plain reason of a firewall policy verdict (FortiGate policy lookup / PAN-OS security-policy-match).
+    names=False: without the policy / rule name and ID (for end users: the portal)."""
+    if not r.get("ok"):
+        return ""
+    lab = str((r.get("verdict") or {}).get("label") or "")
+    kind = lambda w: "firewall policy" if w == "policy" else "security rule"
+    m = re.match(r"ALLOWED by (policy|rule) (.+)$", lab)
+    if m:
+        return "allowed by %s %s" % (kind(m.group(1)), m.group(2).strip()) if names else "allowed by a %s" % kind(m.group(1))
+    m = re.match(r"BLOCKED(?: \(([\w-]+)\))? by (policy|rule) (.+)$", lab)
+    if m:
+        act = {"drop": "dropped silently", "reset-client": "reset sent to the client", "reset-server": "reset sent to "
+               "the server", "reset-both": "reset sent to both sides"}.get(m.group(1) or "", "")
+        return "denied by %s%s" % ("%s %s" % (kind(m.group(2)), m.group(3).strip()) if names else "a " + kind(m.group(2)),
+                                   " (%s)" % act if act else "")
+    if lab.startswith("NO POLICY MATCHED"):
+        return "no firewall policy allows this traffic, so the implicit deny (last rule) drops it"
+    if lab.startswith("NO RULE MATCHED"):
+        return ("no security rule matches; the default rule applies (traffic between zones is denied, inside one zone "
+                "allowed)")
+    if lab.startswith("MATCHED"):
+        return lab[0] + lab[1:].lower() if names else "a firewall rule matches, with an unusual action"
+    return ""
+
+
+# How a logged session ended: FortiGate traffic log 'action', PAN-OS 'session_end_reason' -> (plain words, blocked?).
+FLOW_END = {"close": ("closed normally (TCP FIN)", False), "tcp-fin": ("closed normally (TCP FIN)", False),
+            "accept": ("allowed (session still open, or not TCP)", False),
+            "allow": ("allowed", False),
+            "timeout": ("idle timeout (often: the server never answered)", False),
+            "aged-out": ("aged out (idle timeout; for TCP often: the server never answered)", False),
+            "server-rst": ("reset by the server (TCP RST: often nothing listens on that port)", False),
+            "tcp-rst-from-server": ("reset by the server (TCP RST: often nothing listens on that port)", False),
+            "client-rst": ("reset by the client (TCP RST)", False),
+            "tcp-rst-from-client": ("reset by the client (TCP RST)", False),
+            "ip-conn": ("connection error (IP / ICMP unreachable)", False),
+            "tcp-reuse": ("closed: the port pair was reused by a new session", False),
+            "deny": ("denied by a firewall policy", True), "policy-deny": ("denied by a security rule", True),
+            "drop": ("dropped by a security rule", True), "reset-client": ("denied, reset sent to the client", True),
+            "reset-server": ("denied, reset sent to the server", True), "reset-both": ("denied, reset sent to both", True),
+            "threat": ("stopped by a security profile (threat detected)", True),
+            "decrypt-error": ("ended by a decryption error", True),
+            "resources-unavailable": ("ended: firewall resources unavailable", True)}
+
+
+def flow_end_of(vendor, e):
+    """(how one logged session ended, blocked?)"""
+    act = str(e.get("action") or "").lower()
+    why = str(e.get("session_end_reason") or "").lower()
+    other = lambda a: (("denied (%s)" % a, True) if re.match(r"(deny|drop|block|reset)", a)
+                       else (a or "no end reason logged", False))
+    if vendor == "paloalto":
+        if act in ("deny", "drop") or act.startswith("reset"):
+            return FLOW_END["threat"] if why == "threat" else FLOW_END.get(act) or other(act)
+        return FLOW_END.get(why) or FLOW_END.get(act) or other(act)
+    if e.get("result") == "Denied" and act != "deny":   # FortiGate: accepted by the policy, blocked by a UTM profile
+        return "blocked by a security profile (antivirus / IPS / web filter / application control)", True
+    return FLOW_END.get(act) or other(act)
+
+
+def flow_log_reason(vendor, entries):
+    """From traffic log rows -> ('9 closed normally (TCP FIN), 3 reset by the server ...', 'N denied by ...')."""
+    seen = collections.Counter(flow_end_of(vendor, e) for e in entries or [])
+    part = lambda blk: ", ".join("%d %s" % (n, t) for (t, b), n in seen.most_common() if b == blk)
+    return part(False), part(True)
+
+
 def flow_fw_verdict(sess, sid, leg, proto, within, logs, log_src=True):
     """Policy verdict (+ traffic log) of one firewall for one leg -> (hops, matched policy / rule dict)."""
     v = sess["vendor"]
@@ -7422,6 +7490,7 @@ def flow_fw_verdict(sess, sid, leg, proto, within, logs, log_src=True):
     pol = ft.get("matched_policy") or ft.get("matched_rule") or {}
     hops = [flow_hop(sess, "Policy " + flow_txt(leg), r, ([leg["via"]] if leg["via"] else []) + list(r.get("summary") or [])
                      + list((r.get("data") or {}).get("notes") or []))]
+    hops[0]["reason"], hops[0]["reason_pub"] = flow_policy_reason(r), flow_policy_reason(r, names=False)
     if logs:
         q = {"id": sid, "dest_ip": leg["dst"], "count": "50"}
         if log_src:
@@ -7429,10 +7498,28 @@ def flow_fw_verdict(sess, sid, leg, proto, within, logs, log_src=True):
         lr = (do_pan_logs(dict(q, log_type="traffic", period=FLOW_PAN_PERIOD.get(within, "last-24-hrs"))) if v == "paloalto"
               else fg_auto_logs(do_fg_logs, dict(q, within=within)))
         ent = (lr.get("data") or {}).get("entries") or []
+        if leg["port"]:   # the reason is about this flow's port, when the log says it
+            ent_p = [e for e in ent if str(e.get("to_port") or e.get("destination_port") or "") in ("", leg["port"])]
+        else:
+            ent_p = ent
+        allowed, blocked = flow_log_reason(v, ent_p)
+        blocked_pub = blocked
+        if blocked:
+            rules = collections.Counter(str(e.get("rule") or e.get("policy") or "") for e in ent_p if flow_end_of(v, e)[1])
+            top = next((k for k, _ in rules.most_common() if k), "")
+            imp = v == "fortigate" and top.split(" ")[0] == "0"
+            if top:
+                blocked += " (%s %s%s)" % ("rule" if v == "paloalto" else "policy", top, ": implicit deny" if imp else "")
+            if imp:
+                blocked_pub += " (the implicit deny: no policy allows it)"
         hops.append(flow_hop(sess, "Traffic log %s -> %s" % (leg["src"] if log_src else "any", leg["dst"]), lr, [
-            "%s %s -> %s:%s %s %s" % (e.get("time") or e.get("date_time", ""), e.get("source_ip", ""), e.get("destination_ip", ""),
-                                      e.get("to_port") or e.get("destination_port", ""), e.get("action") or e.get("result", ""),
-                                      e.get("rule") or e.get("policy", "")) for e in ent]))
+            "%s %s -> %s:%s %s%s %s" % (e.get("time") or e.get("date_time", ""), e.get("source_ip", ""), e.get("destination_ip", ""),
+                                        e.get("to_port") or e.get("destination_port", ""), e.get("action") or e.get("result", ""),
+                                        " (%s)" % e["session_end_reason"] if e.get("session_end_reason") else "",
+                                        e.get("rule") or e.get("policy", "")) for e in ent]))
+        both = lambda b_: "; ".join(x for x in ("sessions in the log: " + allowed if allowed else "",
+                                                 "blocked in the log: " + b_ if b_ else "") if x)
+        hops[-1]["reason"], hops[-1]["reason_pub"] = both(blocked), both(blocked_pub)
     return hops, pol
 
 
@@ -8170,14 +8257,19 @@ def do_flow_trace(b):
         stages.append({"vendor": v, "layer": "%s · %s" % (FLOW_ROLE[v], FLOW_VNAME[v]), "state": stt,
                        "devices": ["public → private"] if v == "nat" else [nd["sess"].get("name") or nd["sess"]["host"]],
                        "sees": [flow_txt(l) for l in nd["sees"][:3]],
-                       "checks": ["%s: %s" % (h["check"], h["result"]) for h in hs][:8]})
+                       "checks": ["%s: %s%s" % (h["check"], h["result"], " · " + h["reason"] if h.get("reason") else "")
+                                  for h in hs][:8],
+                       # for end users (the portal): the reasons without policy / rule names or addresses
+                       "why_public": [h["reason_pub"] for h in hs if h.get("reason_pub")][:4],
+                       "blocked_public": next((h.get("reason_pub", "") for h in hs if h["state"] == "bad"), "")})
     path = {"client": src or "client", "target": dst + (":" + port if port else ""), "proto": proto, "stages": stages,
             "servers": [flow_to(l) for l in legs[:3]], "verdict": verdict["kind"]}
     return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000), "path": path,
             "request": "flow trace %s -> %s%s/%s on %d device(s)" % (src or "?", dst, ":" + port if port else "", proto, len(sess)),
             "verdict": verdict, "summary": summary + notes,
-            "data": {"hops": [dict({k: h[k] for k in ("layer", "device", "check", "result", "details")},
-                                   state={"bad": "blocked", "warn": "unclear"}.get(h["state"], h["state"])) for h in hops]}}
+            "data": {"hops": [dict({k: h[k] for k in ("layer", "device", "check", "result")}, reason=h.get("reason", ""),
+                                   details=h["details"], state={"bad": "blocked", "warn": "unclear"}.get(h["state"], h["state"]))
+                              for h in hops]}}
 
 
 def do_flow_trace_api(b):
