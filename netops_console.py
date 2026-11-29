@@ -479,6 +479,16 @@ def rest_get(sess, path, timeout=None):
     return status, 200 <= status < 300, data
 
 
+def rest_try(sess, path, failed, timeout=None):
+    """rest_get that records a timeout / connection error in `failed` instead of raising, so one slow query on a
+    big log does not abort a multi-step lookup."""
+    try:
+        return rest_get(sess, path, timeout)
+    except (urllib.error.URLError, OSError) as e:
+        failed.append("%s: %s" % (urllib.parse.unquote(path)[:120], getattr(e, "reason", e)))
+        return 0, False, {}
+
+
 def execute(sess, spec):
     """spec = {'path': ...} or {'cmd': ...}. Returns a result dict."""
     t0 = time.time()
@@ -9310,7 +9320,7 @@ def do_f5_asm(b):
         if b.get("mode") == "header":
             return f5_asm_by_header(sess, b, t0)
         cutoff = cutoff_epoch(b)
-        outside = []
+        outside, failed, direct_tried, scan_capped = [], [], False, False
         if b.get("mode") == "supportid":
             sid = str(b.get("support_id") or "").strip()
             if not SUPPORT_ID_RE.match(sid):
@@ -9502,9 +9512,20 @@ def do_f5_asm(b):
         else:
             path = "/mgmt/tm/asm/events/requests?$filter=%s&$top=%d" % (urllib.parse.quote(flt), top)
             audit(sess, "ASM request log: " + flt)
-            st, ok, data = rest_get(sess, path)
+            if b.get("mode") == "supportid":
+                # Direct fetch first: on this BIG-IP the request's id is its support ID, and it answers at once,
+                # while a $filter on a large request log can run past the read timeout.
+                p1 = "/mgmt/tm/asm/events/requests/" + sid
+                s1, ok1, d1 = rest_try(sess, p1, failed)
+                direct_tried = True
+                if ok1 and isinstance(d1, dict) and sid in (asm_support_id(d1), str(d1.get("id") or "")):
+                    st, ok, data, path = s1, True, {"items": [d1]}, p1
+                else:
+                    st, ok, data = rest_try(sess, path, failed, timeout=45)
+            else:
+                st, ok, data = rest_get(sess, path)
             if (not ok or not isinstance(data, dict)) and b.get("mode") == "supportid":
-                data = {}  # the device may reject a supportId filter; the lookups below still find it
+                data = {}  # the device may reject or time out on a supportId filter; the lookups below still find it
             elif not ok or not isinstance(data, dict):
                 return {"ok": False, "status": st, "error": "request log query failed (HTTP %s). Is ASM / Advanced "
                         "WAF provisioned and does the account have access?" % st}
@@ -9515,24 +9536,29 @@ def do_f5_asm(b):
                 return sid in (asm_support_id(i), str(i.get("id") or "")) or ('"%s"' % sid) in json.dumps(i)
             seen = [asm_support_id(i) for i in items][:5]
             same = [i for i in items if has_id(i)]
-            if not same:
+            if not same and not direct_tried:
                 # On this BIG-IP the request's id is its support ID: fetch the record directly.
                 p1 = "/mgmt/tm/asm/events/requests/" + sid
-                s1, ok1, d1 = rest_get(sess, p1)
+                s1, ok1, d1 = rest_try(sess, p1, failed)
                 if ok1 and isinstance(d1, dict) and has_id(d1):
                     same, path, st = [d1], p1, s1
-            if not same:
+            if not same and time.time() - t0 < 90:
                 # Scan newest first: the default order is oldest first, so recent requests are never reached.
                 order = "$orderby=requestDatetime%20desc&"
-                s0, ok0, d0 = rest_get(sess, "/mgmt/tm/asm/events/requests?" + order + "$top=1")
+                s0, ok0, d0 = rest_try(sess, "/mgmt/tm/asm/events/requests?" + order + "$top=1", failed)
                 newest_first = ok0 and isinstance(d0, dict) and bool(d0.get("items"))
                 base = "/mgmt/tm/asm/events/requests?" + (order if newest_first else "")
                 prev_first = None
                 for skip in range(0, 20000, 200):
                     if time.time() - t0 > 100:
+                        scan_capped = True
                         break
                     path = base + "$top=200&$skip=%d" % skip
-                    st, ok, data = rest_get(sess, path)
+                    nfail = len(failed)
+                    st, ok, data = rest_try(sess, path, failed, timeout=30)
+                    if len(failed) > nfail:
+                        scan_capped = True
+                        break  # the device is too slow to page the log; report what was reached
                     page = data.get("items", []) if ok and isinstance(data, dict) else []
                     first_id = json.dumps(page[0], sort_keys=True) if page else None
                     if skip and first_id == prev_first:
@@ -9595,6 +9621,16 @@ def do_f5_asm(b):
                     "verdict": {"label": "SUPPORT ID %s FOUND, BUT OUTSIDE THE TIME RANGE" % sid, "kind": "info"},
                     "summary": ["The request was logged at %s, which is older than the selected range (%s). "
                                 "Choose a longer range or 'any time' to see it." % (when, b.get("within") or "any time")],
+                    "data": {}}
+        if not items and (failed or scan_capped):
+            return {"ok": True, "incomplete": True, "status": st, "ms": int((time.time() - t0) * 1000), "request": "GET " + path,
+                    "verdict": {"label": "LOOKUP INCOMPLETE for support ID %s: the BIG-IP answered too slowly" % sid,
+                                "kind": "warn"},
+                    "summary": ["The ASM request log did not answer in time, so the search did not reach every entry "
+                                "(a large local request log makes these REST queries slow). Retry, pick a shorter time "
+                                "range, or look the ID up in the GUI: Security > Event Logs > Application > Requests."]
+                    + ["Timed out / failed: " + x for x in failed[:4]]
+                    + ["Support IDs the device returned (first few): " + (", ".join(seen) or "none")],
                     "data": {}}
         if not items:
             return {"ok": True, "status": st, "ms": int((time.time() - t0) * 1000), "request": "GET " + path,
