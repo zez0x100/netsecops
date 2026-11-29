@@ -410,6 +410,70 @@ PROFILE_FILE = os.path.join(DATA_DIR, "device_profiles.json")
 # Transport
 # ----------------------------------------------------------------------------
 def http_full(sess, method, path, headers=None, data=None, timeout=20):
+    st, h, body = http_once(sess, method, path, headers, data, timeout)
+    tok = (headers or {}).get("X-F5-Auth-Token")
+    if st == 401 and tok and sess.get("_f5cred") and f5_relogin(sess, tok):   # F5 token expired: log in again once
+        st, h, body = http_once(sess, method, path, dict(headers, **{"X-F5-Auth-Token": sess["hdr"]["X-F5-Auth-Token"]}),
+                                data, timeout)
+    return st, h, body
+
+
+# ---- F5 token authentication ----------------------------------------------------------------------------------
+# Basic auth makes the BIG-IP check the password on every REST call: with a remote account (TACACS+ / RADIUS / LDAP)
+# that is a round trip to the auth server per call, and a dashboard or log search makes hundreds of calls. So log in
+# once (/mgmt/shared/authn/login), send X-F5-Auth-Token, and log in again when the token expires. Devices that do not
+# offer token login keep Basic auth.
+F5_LOGIN_LOCK = threading.Lock()
+# Token lifetime asked for (default 1200 s, maximum 36000). Two hours: an expired token is renewed on the next call,
+# and one left behind by a console that was stopped (not disconnected) is gone soon. The BIG-IP caps active tokens per
+# account (about 100), and team consoles share one account per device; past the cap the login fails -> Basic auth.
+F5_TOKEN_TIMEOUT = 7200
+
+
+def f5_token_login(sess):
+    """Log in with the saved credentials; on success sess["hdr"] carries the token. -> (ok, HTTP status, detail)."""
+    user, pw = sess["_f5cred"]
+    body = json.dumps({"username": user, "password": pw, "loginProviderName": "tmos"}).encode()
+    st, _, raw = http_once(sess, "POST", "/mgmt/shared/authn/login", {"Content-Type": "application/json"}, body, 30)
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        d = {}
+    tok = ((d.get("token") or {}).get("token") if isinstance(d, dict) else "") or ""
+    if not (200 <= st < 300) or not re.match(r"^[A-Za-z0-9]{8,128}$", str(tok)):
+        return False, st, d
+    hdr = {"X-F5-Auth-Token": tok}
+    try:   # a longer lifetime: fewer logins on a long session (best effort, older versions refuse it)
+        http_once(sess, "PATCH", "/mgmt/shared/authz/tokens/" + tok, dict(hdr, **{"Content-Type": "application/json"}),
+                  json.dumps({"timeout": F5_TOKEN_TIMEOUT}).encode(), 20)
+    except (urllib.error.URLError, OSError):
+        pass
+    sess["hdr"] = hdr
+    sess["f5_auth"] = "token"
+    return True, st, d
+
+
+def f5_relogin(sess, failed_tok):
+    """A call was refused with this token: log in again (once for all threads). True if there is a new token."""
+    with F5_LOGIN_LOCK:
+        if sess.get("hdr", {}).get("X-F5-Auth-Token") not in (None, failed_tok):
+            return True   # another thread already logged in again
+        try:
+            return f5_token_login(sess)[0]
+        except (urllib.error.URLError, OSError):
+            return False
+
+
+def f5_token_logout(sess):
+    tok = (sess.get("hdr") or {}).get("X-F5-Auth-Token")
+    if tok and sess.get("vendor") == "f5":
+        try:   # the BIG-IP limits active tokens per user: give this one back
+            http_once(sess, "DELETE", "/mgmt/shared/authz/tokens/" + tok, {"X-F5-Auth-Token": tok}, None, 10)
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+
+
+def http_once(sess, method, path, headers=None, data=None, timeout=20):
     if not HOST_RE.match(str(sess["host"])) or not str(path).startswith("/"):
         raise ValueError("invalid host or path")
     url = "https://%s:%d%s" % (sess["host"], sess["port"], path)
@@ -1290,9 +1354,17 @@ def do_connect(b):
         if vendor == "f5":
             if not user or not pw:
                 return {"ok": False, "error": "username and password required"}
-            cred = base64.b64encode(("%s:%s" % (user, pw)).encode()).decode()
-            sess["hdr"] = {"Authorization": "Basic " + cred}
+            sess["_f5cred"] = (user, pw)   # memory only: to log in again when the token expires
+            tok_ok, tst, tdata = f5_token_login(sess)
+            if not tok_ok and tst == 401:   # wrong user / password: no second try with Basic (account lockout)
+                return {"ok": False, "error": reject_text(vendor, tst, tdata)}
+            if not tok_ok:   # no token login on this device: Basic auth, as before
+                cred = base64.b64encode(("%s:%s" % (user, pw)).encode()).decode()
+                sess["hdr"] = {"Authorization": "Basic " + cred}
+                sess["f5_auth"] = "basic"
             status, ok, data = rest_get(sess, "/mgmt/tm/sys/version")
+            if not ok and tok_ok:
+                f5_token_logout(sess)
             if ok and not isinstance(data, dict):
                 return {"ok": False, "error": "this address did not answer like a BIG-IP (got a non-JSON "
                                               "page). Check the host/port and the selected vendor."}
@@ -1654,6 +1726,7 @@ def do_disconnect(b):
     with LOCK:
         s = SESSIONS.pop(b.get("id"), None)
     if s:
+        f5_token_logout(s)
         audit(s, "disconnected")
     return {"ok": True}
 
@@ -9898,14 +9971,19 @@ F5_SEC_RULES = (("type", "Attack types"), ("vio", "Violations"), ("sig", "Signat
 F5_CNT_TIME = (("requestDatetime", "'%Y-%m-%dT%H:%M:%SZ'"), ("requestDatetime", "'%Y-%m-%dT%H:%M:%S'"),
                ("requestDatetime", "%Y-%m-%dT%H:%M:%SZ"), ("occurrenceTime", "'%Y-%m-%dT%H:%M:%SZ'"))
 F5_CNT_STEP = {1: 300, 6: 900, 24: 3600, 72: 7200, 168: 14400}   # chart buckets when counting on the device
+F5_CNT_SLOW = 10   # seconds for the one total count above which the per-period counts are skipped (chart from sample)
+F5_DASH_SAMPLE_S, F5_DASH_COUNT_S = 60, 80   # dashboard deadlines (s from the start) for the sample and the counts
 
 
-def f5_asm_count(sess, flt, cap):
-    """Entries matching flt, counted by the device (totalItems); None if it does not say."""
+def f5_asm_count(sess, flt, cap, timeout=60, fails=None):
+    """Entries matching flt, counted by the device (totalItems); None if it does not say. A timeout / connection error
+    is added to fails (a list) when one is given."""
     q = "/mgmt/tm/asm/events/requests?" + ("$filter=%s&" % urllib.parse.quote(flt) if flt else "") + "$top=1" + cap["extra"]
     try:
-        st, ok, d = rest_get(sess, q, 60)
-    except (urllib.error.URLError, OSError):
+        st, ok, d = rest_get(sess, q, timeout)
+    except (urllib.error.URLError, OSError) as e:
+        if fails is not None:
+            fails.append(str(getattr(e, "reason", e)))
         return None
     n = d.get("totalItems") if ok and isinstance(d, dict) else None
     if isinstance(n, bool):
@@ -9981,11 +10059,18 @@ def f5_sec_events(sess, items, t0, budget=110):
     status_of = lambda i: str(first(i, "requestStatus", "enforcementState") or "unknown").lower()   # noqa: E731
     sample = [i for i in items if status_of(i) not in ASM_STATUS["passed"]]
     with_v = sum(1 for i in sample if i.get("violations"))
-    for i in sample:
-        if i.get("violations") or enriched >= 300 or time.time() - t0 > budget - 5:
-            continue
-        if asm_enrich(sess, i):
-            enriched += 1
+    todo = [i for i in sample if not i.get("violations")][:300]
+
+    def one(i):   # full records read 6 at a time (one by one took minutes on a slow unit)
+        if time.time() - t0 > budget - 5:
+            return False
+        try:
+            return asm_enrich(sess, i)
+        except (urllib.error.URLError, OSError):
+            return False
+    if todo:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            enriched = sum(1 for x in ex.map(one, todo) if x)
     evs = []
     for i in items:
         stt = status_of(i)
@@ -10014,24 +10099,11 @@ def f5_secdash_counted(sess, b, rng, hours, f, cap, t0, spec):
     nb = int(hours * 3600 / step)
     edges = [start + i * step for i in range(nb)]
     sflt = {a: asm_status_flt(sess, a) for a in ("blocked", "alerted", "passed")}
-    jobs = [("total", "", 0)] + [(a, sflt[a], i) for a in ("blocked", "alerted", "passed") if sflt[a] for i in range(nb)]
-    deadline = t0 + 75
+    cfails, sfails = [], []   # timeouts / connection errors while counting / sampling
+    cdeadline, sdeadline = t0 + F5_DASH_COUNT_S, t0 + F5_DASH_SAMPLE_S
 
-    def cnt(job):
-        a, sf, i = job
-        if time.time() > deadline:
-            return None
-        tf = f5_asm_tf(cap, "gt", edges[i])
-        return f5_asm_count(sess, "%s and %s" % (sf, tf) if sf else tf, cap)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        got = dict(zip([(a, i) for a, _, i in jobs], ex.map(cnt, jobs)))
-    total = got.get(("total", 0))
-    series, exact = {}, {}
-    for a in ("blocked", "alerted", "passed"):
-        cum = [got.get((a, i)) for i in range(nb)] if sflt[a] else []
-        if cum and None not in cum:
-            exact[a] = cum[0]
-            series[a] = [max(0, cum[i] - (cum[i + 1] if i + 1 < nb else 0)) for i in range(nb)]
+    def left(deadline):   # per-query timeout: never past the deadline (a running query used to outlive it)
+        return min(30, deadline - time.time())
     # One status picked (a headline / tile click): the F5 counts it exactly and the sample is taken within that status,
     # so the top lists describe only those requests.
     fa = f.get("action") if list(f) == ["action"] and sflt.get(f.get("action")) else None
@@ -10041,20 +10113,59 @@ def f5_secdash_counted(sess, b, rng, hours, f, cap, t0, spec):
     per = max(50, min(500, 2400 // nwin))
 
     def win(k):
-        if time.time() > t0 + 95:
+        if left(sdeadline) < 3:
+            sfails.append("not started: time limit")
             return []
         flt = "%s and %s" % (f5_asm_tf(cap, "gt", wedge[k]), f5_asm_tf(cap, "lt", wedge[k + 1]))
         if fa:
             flt = "%s and %s" % (sflt[fa], flt)
         try:
             _, ok, d = rest_get(sess, "/mgmt/tm/asm/events/requests?$filter=%s&$orderby=%s%%20desc&$top=%d"
-                                % (urllib.parse.quote(flt), cap["tf"][0], per), 60)
-        except (urllib.error.URLError, OSError):
+                                % (urllib.parse.quote(flt), cap["tf"][0], per), left(sdeadline))
+        except (urllib.error.URLError, OSError) as e:
+            sfails.append(str(getattr(e, "reason", e)))
             return []
+        if not ok:
+            sfails.append("HTTP error")
         return d.get("items", []) if ok and isinstance(d, dict) else []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        items = [i for part in ex.map(win, range(nwin)) for i in part]
-    evs, sample, with_v, enriched = f5_sec_events(sess, items, t0, budget=115)
+    # 1. the sample starts at once: it is what the top lists, attack types and requests come from, so it always gets
+    # its full time, whatever the counting does
+    sex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    sfut = [sex.submit(win, k) for k in range(nwin)]
+    # 2. meanwhile one count, timed: a unit that needs long for one count would need minutes for the per-period
+    # counts. Then they are skipped and the chart comes from the sample.
+    tc = time.time()
+    total = f5_asm_count(sess, f5_asm_tf(cap, "gt", start), cap, min(30, F5_DASH_SAMPLE_S / 2.0), cfails)
+    t_total = time.time() - tc
+    slow = total is None or t_total > F5_CNT_SLOW
+    jobs = [] if slow else [(a, sflt[a], i) for a in ("blocked", "alerted", "passed") if sflt[a] for i in range(nb)]
+
+    def cnt(job):
+        a, sf, i = job
+        if left(cdeadline) < 3:
+            return None
+        return f5_asm_count(sess, "%s and %s" % (sf, f5_asm_tf(cap, "gt", edges[i])), cap, left(cdeadline), cfails)
+    # 3. the per-period counts run on the device while the sample finishes and its details are read
+    cex = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+    cfut = [((a, i), cex.submit(cnt, (a, sf, i))) for a, sf, i in jobs]
+    got = {("total", 0): total}
+    items = [i for fu in sfut for i in fu.result()]   # each window ends by the sample deadline
+    sex.shutdown(wait=False)
+    evs, sample, with_v, enriched = f5_sec_events(sess, items, t0, budget=95)
+    for key, fu in cfut:
+        try:
+            got[key] = fu.result(timeout=max(0.1, cdeadline - time.time()))
+        except concurrent.futures.TimeoutError:
+            got[key] = None
+    for _, fu in cfut:
+        fu.cancel()   # not started yet: drop (cancel_futures needs Python 3.9)
+    cex.shutdown(wait=False)
+    series, exact = {}, {}
+    for a in ("blocked", "alerted", "passed"):
+        cum = [got.get((a, i)) for i in range(nb)] if sflt[a] and not slow else []
+        if cum and None not in cum:
+            exact[a] = cum[0]
+            series[a] = [max(0, cum[i] - (cum[i + 1] if i + 1 < nb else 0)) for i in range(nb)]
     allev = len(evs)
     evs = [e for e in evs if secdash_match(e, f)]
     spec = dict(spec, svc_title=spec["svc_title"] + " · sample",
@@ -10092,8 +10203,19 @@ def f5_secdash_counted(sess, b, rng, hours, f, cap, t0, spec):
             if f else ""))
         if f:
             notes.append("With a filter the dashboard shows the matching requests of the sample, not exact totals.")
-        elif total is None or not series:
-            notes.append("The F5 did not finish counting in time; the figures are from the sample only.")
+        elif total is not None and slow:
+            notes.append("The F5 counted %s request(s) in the range, but one count took %.0f s, so the chart by period "
+                         "was not counted (it would take minutes): the chart and top lists are from the sample."
+                         % ("{:,}".format(total), t_total))
+        elif total is None:
+            notes.append("The F5 did not answer the count in time; the figures are from the sample only.")
+        elif not series:
+            notes.append("The per-period counts did not finish in time; the chart is from the sample only.")
+    if sfails:
+        notes.append("%d of %d sample queries got no answer in time (%s)." % (
+            len(sfails), nwin, "; ".join(sorted(set(sfails)))[:200]))
+    if cfails:
+        notes.append("%d count queries got no answer in time (%s)." % (len(cfails), "; ".join(sorted(set(cfails)))[:200]))
     notes.append("Violation details: %d blocked / alerted request(s) carried them, %d full record(s) read." % (with_v, enriched))
     if f.get("rule") and len(sample) > with_v + enriched:
         notes.append("The attack type / violation / signature filter can only match the %d request(s) whose details were "
@@ -10104,14 +10226,21 @@ def f5_secdash_counted(sess, b, rng, hours, f, cap, t0, spec):
     if not any(e["t"]["country"] for e in evs):
         notes.append("No country in these log entries (the logging profile or this TMOS version does not include "
                      "geolocation in the list view).")
-    tot_v = total if counted else len(evs)
+    tot_v = total if counted or (total is not None and not f) else len(evs)
     blk = exact.get("blocked") if counted else sum(1 for e in evs if e["mit"])
     alr = exact.get("alerted", 0) if counted else sum(1 for e in evs if e["action"] == "alerted")
+    verdict = {"label": "%s ASM REQUESTS · %s BLOCKED · %s ALERTED" % (
+        "{:,}".format(tot_v), "{:,}".format(blk or 0), "{:,}".format(alr or 0)), "kind": "warn" if (blk or alr) else "ok"}
+    if not allev and (sfails or total is None or total):
+        # No sample although the device has (or may have) requests: never show that as a clean zero.
+        verdict = {"label": "INCOMPLETE · THE F5 ANSWERED TOO SLOWLY" + (" · %s REQUESTS COUNTED" % "{:,}".format(total)
+                                                                        if total else ""), "kind": "warn"}
+        notes.insert(0, "The request log could not be read in time, so this is not a real zero. A large local ASM "
+                        "request log makes these REST queries slow: try a shorter range, or log only illegal requests "
+                        "(logging profile) to keep the local log small.")
     r = {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000),
          "request": "GET /mgmt/tm/asm/events/requests (counted on the device, sampled in %d slices)" % nwin,
-         "verdict": {"label": "%s ASM REQUESTS · %s BLOCKED · %s ALERTED" % (
-             "{:,}".format(tot_v), "{:,}".format(blk or 0), "{:,}".format(alr or 0)),
-             "kind": "warn" if (blk or alr) else "ok"}, "summary": notes, "data": data}
+         "verdict": verdict, "summary": notes, "data": data}
     r["secdash"] = dash
     return r
 
