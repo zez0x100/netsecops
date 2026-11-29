@@ -15479,6 +15479,59 @@ FAVICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><def
                'd="m12 13 6 5-6 5" fill="none" stroke="#2EE6C5" stroke-width="2.6" stroke-linecap="round" '
                'stroke-linejoin="round"/><path d="M20.5 24h5" stroke="#FF7A59" stroke-width="2.6" stroke-linecap="round"/></svg>')
 
+# Vendor logos in the device list: the brand marks from Simple Icons (simpleicons.org, CC0 1.0), viewBox 0 0 24 24,
+# shown in the brand colour on a white tile. The marks remain trademarks of their owners; used only to identify the
+# vendor of a device. A vendor without a mark here (SolarWinds) gets its initials.
+VENDOR_LOGOS = {
+    "fortinet": ("Fortinet", "#EE3124",
+                 "M0 9.785h6.788v4.454H0zm8.666-6.33h6.668v4.453H8.666zm0 12.637h6.668v4.454H8.666zm8.522-6.307H24v4.454h-6.812z"
+                 "M2.792 3.455C1.372 3.814.265 5.404 0 7.425v.506h6.788V3.454zM0 16.091v.554c.24 1.926 1.276 3.466 2.624 3.9h4.188"
+                 "v-4.454zm24-8.184v-.506c-.265-1.998-1.372-3.587-2.792-3.972h-4.02v4.454H24zM21.376 20.57c1.324-.458 2.36-1.974 "
+                 "2.624-3.9v-.554h-6.812v4.454Z"),
+    "paloalto": ("Palo Alto Networks", "#FA582D",
+                 "m10.278 15.443 1.705 1.705-3.426 3.426-3.427-3.426 8.592-8.591-1.705-1.705 3.426-3.426 3.427 3.426-8.592 8.591z"
+                 "M0 12.017l3.426 3.426 8.591-8.59-3.426-3.427L0 12.017zm11.983 5.13 3.426 3.427L24 11.983l-3.426-3.426-8.591 8.59z"),
+    "f5": ("F5", "#E4002B",
+           "M12 0C5.373 0 0 5.373 0 12a11.943 11.943 0 002.336 7.1113c.509.004.8594-.111.8984-.33.046-.229.0068-.5825-.0332-.9395"
+           "a55.067 55.067 0 01-.2344-7.4473c-.609.027-1.1547.055-1.6777.086.02-.471.046-.9188.084-1.3828.517-.05 1.064-.0936 "
+           "1.666-.1446.026-.406.0568-.7983.0918-1.1953.27-2.43 2.828-3.9162 4.959-4.4902.946-.23 1.5245-.3022 1.9785-.3262"
+           ".164-.005.3405-.0117.5175-.0117.442 0 .8899.0414 1.1739.2344.46.345.9135.6873 1.3965 1.0683.048.065.1024.1678-.0176"
+           ".3438-.222.26-.4371.5084-.6621.7754-.13.157-.3454.1164-.5274.0664-.38-.194-.7462-.3728-1.1172-.5528-.672-.299-1.3666"
+           "-.6061-2.1406-.5761-.483.039-.951.532-1 1.209a101.41 101.41 0 00-.1504 3.2285c1.343-.038 2.6837-.0624 4.0957-.0684"
+           "l-.002.9453c-.46.206-.8954.413-1.3574.623-.953.011-1.8595.0202-2.7715.0352a125.13 125.13 0 00.1192 7.9317c.024.378"
+           ".0424.7605.1504 1.0175.13.322.8798.5701 2.5098.6621.007.284.0153.5532.0253.8282-2.655-.077-5.205-.3302-7.248-.6992"
+           "A11.962 11.962 0 0012 24c6.628 0 12-5.373 12-12a11.942 11.942 0 00-2.0957-6.7754c-.147.607-.2252 1.2378-.3672 1.8828"
+           "-1.8-.234-3.9131-.4053-6.2871-.4883-.191.602-.3711 1.192-.5781 1.836 3.973.245 5.9048 1.2924 7.0508 2.5254 1.113 "
+           "1.248 1.3501 2.6262 1.2851 3.9062-.143 2.081-1.0613 3.3971-2.3203 4.3711-1.274.96-2.8139 1.436-4.0469 1.539-1.819"
+           ".137-4.2515-.2962-4.7695-.6132a178.03 178.03 0 01-.9492-2.2012c-.08-.166-.1294-.3371.0976-.5351.354-.339.6928-.6667 "
+           "1.0508-1.0137.158-.155.3338-.2991.4668-.0781.489.755.9473 1.4477 1.4063 2.1367.522.77 1.3167 1.4695 3.0527 1.3535 "
+           "1.459-.13 2.5675-1.2333 2.6855-2.4473.128-2.246-2.1446-3.8396-8.0546-4.3496a2571.27 2571.27 0 013.123-9.371c1.404"
+           ".065 2.7043.1798 3.9453.3398.919.116 1.772.3287 2.627.4277A11.973 11.973 0 0012 0z"),
+    "cloudflare": ("Cloudflare", "#F38020",
+                   "M16.5088 16.8447c.1475-.5068.0908-.9707-.1553-1.3154-.2246-.3164-.6045-.499-1.0615-.5205l-8.6592-.1123a.1559"
+                   ".1559 0 0 1-.1333-.0713c-.0283-.042-.0351-.0986-.021-.1553.0278-.084.1123-.1484.2036-.1562l8.7359-.1123c1.0351"
+                   "-.0489 2.1601-.8868 2.5537-1.9136l.499-1.3013c.0215-.0561.0293-.1128.0147-.168-.5625-2.5463-2.835-4.4453-5.5499"
+                   "-4.4453-2.5039 0-4.6284 1.6177-5.3876 3.8614-.4927-.3658-1.1187-.5625-1.794-.499-1.2026.119-2.1665 1.083-2.2861 "
+                   "2.2856-.0283.31-.0069.6128.0635.894C1.5683 13.171 0 14.7754 0 16.752c0 .1748.0142.3515.0352.5273.0141.083.0844"
+                   ".1475.1689.1475h15.9814c.0909 0 .1758-.0645.2032-.1553l.12-.4268zm2.7568-5.5634c-.0771 0-.1611 0-.2383.0112-.0566 "
+                   "0-.1054.0415-.127.0976l-.3378 1.1744c-.1475.5068-.0918.9707.1543 1.3164.2256.3164.6055.498 1.0625.5195l1.8437"
+                   ".1133c.0557 0 .1055.0263.1329.0703.0283.043.0351.1074.0214.1562-.0283.084-.1132.1485-.204.1553l-1.921.1123c-1.041"
+                   ".0488-2.1582.8867-2.5527 1.914l-.1406.3585c-.0283.0713.0215.1416.0986.1416h6.5977c.0771 0 .1474-.0489.169-.126"
+                   ".1122-.4082.1757-.837.1757-1.2803 0-2.6025-2.125-4.727-4.7344-4.727"),
+}
+VENDOR_LOGO_OF = {"fortigate": "fortinet", "fortiweb": "fortinet", "fortiadc": "fortinet", "paloalto": "paloalto",
+                  "f5": "f5", "cloudflare": "cloudflare"}
+
+
+def vendor_logo_svg(vendor, size=16):
+    """The vendor's logo as an inline <svg> (brand colour), or "" when there is none."""
+    k = VENDOR_LOGO_OF.get(vendor)
+    if not k:
+        return ""
+    name, col, d = VENDOR_LOGOS[k]
+    return ('<svg viewBox="0 0 24 24" width="%d" height="%d" role="img" aria-label="%s"><title>%s</title>'
+            '<path fill="%s" d="%s"/></svg>' % (size, size, name, name, col, d))
+
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -15573,8 +15626,8 @@ border:1px solid transparent;cursor:pointer}
 .dghead{display:flex;align-items:center;gap:8px;padding:5px 10px 5px 12px;font-size:13.5px;background:var(--dc);color:var(--dt);cursor:pointer;font-weight:700;user-select:none}
 .dghead .dgname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dghead .dgvi{flex:none;width:22px;height:22px;border-radius:6px;background:var(--dt);color:var(--dc);display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:800;letter-spacing:0;line-height:1;margin-left:-4px}
+.dghead .dgvi.logo{background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.08)}.dghead .dgvi svg{width:15px;height:15px;display:block}
 .dghead .dgbad{background:#fff;color:#d93025;font-size:11px;font-weight:800;border-radius:9px;padding:0 6px;line-height:16px}.dghead .dgbad[hidden]{display:none}
-.dghead .dgtag{font-size:10px;font-weight:600;opacity:.85;text-transform:uppercase;letter-spacing:.04em}
 .dghead .dgcar{width:14px;text-align:center;transition:transform .15s}.dgrp.open .dghead .dgcar{transform:rotate(180deg)}
 .dghead .dgx{background:none;border:0;color:inherit;opacity:0;padding:0 4px;font-size:13px;cursor:pointer;width:auto}.dghead:hover .dgx,.dghead .dgx:focus{opacity:.85}
 .dgrp.sel{box-shadow:0 0 0 2px var(--dc)}
@@ -16422,7 +16475,13 @@ async function flowTrace(){if(!g("ft_dst").trim())return show({ok:false,error:"e
 const DCOL=[["#1a73e8","#fff"],["#188038","#fff"],["#fa903e","#202124"],["#9334e6","#fff"],["#d93025","#fff"],["#007b83","#fff"],
  ["#f9ab00","#202124"],["#d01884","#fff"],["#5f6368","#fff"]];
 const VSHORT={f5:"F5",fortigate:"FortiGate",paloalto:"Palo Alto",cloudflare:"Cloudflare",fortiweb:"FortiWeb",fortiadc:"FortiADC",solarwinds:"SolarWinds"};
-const VINIT={f5:"F5",fortigate:"FG",paloalto:"PA",cloudflare:"CF",fortiweb:"FW",fortiadc:"FA",solarwinds:"SW"};   // badge before the device name
+const VINIT={f5:"F5",fortigate:"FG",paloalto:"PA",cloudflare:"CF",fortiweb:"FW",fortiadc:"FA",solarwinds:"SW"};   // when there is no logo
+const VLOGO=__VLOGOS__;   // vendor -> [name, brand colour, SVG path] (VENDOR_LOGOS in the server code)
+function vendorBadge(v){const l=VLOGO[v],b=mk("span","dgvi"+(l?" logo":""));b.title=l?l[0]:(VSHORT[v]||v);
+ if(l){const NS="http://www.w3.org/2000/svg",s=document.createElementNS(NS,"svg"),p=document.createElementNS(NS,"path");
+  s.setAttribute("viewBox","0 0 24 24");s.setAttribute("aria-hidden","true");p.setAttribute("fill",l[1]);p.setAttribute("d",l[2]);s.appendChild(p);b.appendChild(s)}
+ else{b.textContent=VINIT[v]||String(v||"?").slice(0,2).toUpperCase();b.setAttribute("aria-hidden","true")}
+ return b}
 const MENU={
  f5:[["Vendor advisory","chk:advcfg"],["Health & alarms","mon"],["SSH to device","ssh"],
   ["WAF",[["asm","ASM / Advanced WAF request log"],["chk:secdash","Security dashboard"],["waf","WAF posture"]]],
@@ -16528,8 +16587,8 @@ function renderDevs(){const el=$("#devs");el.innerHTML="";el.classList.remove("m
   w.style.setProperty("--dc",col.c);w.style.setProperty("--dt",col.t);
   const hd=mk("div","dghead");hd.title=(VSHORT[d.vendor]||d.vendor)+" · "+d.host;hd.tabIndex=0;hd.setAttribute("role","button");hd.setAttribute("aria-expanded",open?"true":"false");
   hd.onclick=()=>devClick(d);hd.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();devClick(d)}};
-  const vi=mk("span","dgvi",VINIT[d.vendor]||String(d.vendor||"?").slice(0,2).toUpperCase());vi.setAttribute("aria-hidden","true");hd.appendChild(vi);
-  hd.appendChild(mk("span","dgname",d.name));const bd=mk("span","dgbad");bd.dataset.dev=d.name;bd.hidden=true;hd.appendChild(bd);hd.appendChild(mk("span","dgtag",VSHORT[d.vendor]||d.vendor));
+  hd.appendChild(vendorBadge(d.vendor));
+  hd.appendChild(mk("span","dgname",d.name));const bd=mk("span","dgbad");bd.dataset.dev=d.name;bd.hidden=true;hd.appendChild(bd);
   const x=mk("button","dgx","✕");x.title="Disconnect "+d.name;x.setAttribute("aria-label","Disconnect "+d.name);x.onclick=e=>disconnect(d.id,e);hd.appendChild(x);
   hd.appendChild(mk("span","dgcar","⌄"));w.appendChild(hd);
   if(open){const body=mk("div","dgbody"),v=d.id===cur&&menu?viewOf(d):null;
@@ -18118,6 +18177,8 @@ document.addEventListener("keydown",e=>{if(e.key==="Escape"&&dashOpen&&!e._ai&&!
 api("/api/catalog").then(c=>{catalog=c;devicesRestore()});loadProfiles();vaultLoad();aiInit();try{if(localStorage.getItem("ai_open"))aiToggle(true);if(localStorage.getItem("ai_full"))aiFull(true);if(localStorage.getItem("dash_open"))setTimeout(()=>{if(devices.length)dashToggle(true)},2000)}catch(e){}
 </script></body></html>
 """
+# vendor -> [name, brand colour, path] for the device list (one copy of the logos, in VENDOR_LOGOS)
+PAGE = PAGE.replace("__VLOGOS__", json.dumps({v: VENDOR_LOGOS[k] for v, k in VENDOR_LOGO_OF.items()}).replace("</", "<\\/"))
 
 
 # ---- Device monitor: the page pops up a message when something goes down (read-only polling) --------------------
