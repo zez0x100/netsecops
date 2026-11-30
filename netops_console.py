@@ -228,6 +228,13 @@ CATALOG = {
                     P("port", "Destination port (optional)", "443", required=False),
                     P("proto", "Protocol: tcp, udp or icmp", "tcp", "tcp", required=False),
                     P("vdom", "VDOM (optional)", "root", required=False)]},
+        {"id": "polmatch", "group": "Policy", "label": "Policy match for a flow (firewall policy, NAT and SSL "
+         "inspection the FortiGate applies)", "handler": "fg_policy_match",
+         "params": [P("src", "Source IP", "10.1.1.10"), P("dst", "Destination IP", "203.0.113.10"),
+                    P("port", "Destination port (optional)", "443", required=False),
+                    P("proto", "Protocol: tcp, udp or icmp", "tcp", "tcp", required=False),
+                    P("srcintf", "Ingress interface (optional: from the route to the source)", "port1", required=False),
+                    P("vdom", "VDOM (optional)", "root", required=False)]},
         {"id": "polstats", "group": "Policy", "label": "Firewall policy hit counts", "path": "/api/v2/monitor/firewall/policy"},
         {"id": "sessions", "group": "Sessions", "label": "Session list (IPv4)", "path": "/api/v2/monitor/firewall/session?count={count}&ip_version=ipv4",
          "params": [P("count", "Max rows", "20", "20")]},
@@ -2511,7 +2518,7 @@ def fg_cmdb(sess, name, vdom):
     return None
 
 
-def fg_lookup(sess, ip, vdom, flow, refs=True):
+def fg_lookup(sess, ip, vdom, flow, refs=True, extra=True):
     notes = []
     addrs, grps, pols = (fg_cmdb(sess, n, vdom) if refs else [] for n in ("address", "addrgrp", "policy"))
     if pols is None:
@@ -2592,6 +2599,11 @@ def fg_lookup(sess, ip, vdom, flow, refs=True):
                     verdict = {"label": "MATCHED %s (action: %s)" % (label.strip(), act), "kind": "info"}
                 summary.insert(0, "Flow %s -> %s port %s %s (ingress %s): policy %s, action '%s'" % (
                     flow["src"], flow["dst"], flow["port"] or "-", flow["proto"], flow["srcintf"], pid, act))
+                if act == "accept" and extra:   # the NAT and SSL inspection this policy applies to the flow
+                    x, s2, n2 = fg_flow_extra(sess, vdom, flow, pol)
+                    res["flow_test"].update({"nat": x["nat"], "decryption": x["decryption"]})
+                    summary.extend(s2)
+                    notes.extend(n2)
             else:
                 verdict = {"label": "NO POLICY MATCHED (implicit deny)", "kind": "bad"}
                 summary.insert(0, "Policy lookup returned no policy. Confirm the ingress interface is correct.")
@@ -2599,6 +2611,126 @@ def fg_lookup(sess, ip, vdom, flow, refs=True):
     if verdict is None:
         verdict = {"label": "%d POLICY(IES) REFERENCE THIS %s" % (len(rules), ("SUBNET" if isinstance(ip, (ipaddress.IPv4Network, ipaddress.IPv6Network)) else "IP")), "kind": "info"}
     return res, summary, verdict
+
+
+# ---- FortiGate: NAT and SSL inspection (decryption) the matched policy applies to a flow ----------------------------
+FG_SSL_TXT = {"deep-inspection": "decrypted (deep inspection)", "certificate-inspection": "NOT decrypted (certificate inspection only)",
+              "disable": "NOT decrypted (inspection off)"}
+
+
+def fg_flow_extra(sess, vdom, flow, pol):
+    """Destination NAT (VIP), source NAT (policy NAT / IP pool / central SNAT) and SSL inspection of the flow, from
+    the accept policy the lookup matched -> ({nat, decryption}, summary lines, notes)."""
+    vq = ("?vdom=" + urllib.parse.quote(vdom)) if vdom else ""
+    names = lambda x: [i.get("name") for i in as_list(x) if isinstance(i, dict)]
+    summary, notes = [], []
+    nat = {}
+    # destination NAT: a VIP whose external address (and port) is the destination
+    v, nxt = flow_fg_vip(fg_cmdb(sess, "vip", vdom), flow_leg(flow["src"], flow["dst"], flow.get("port") or ""))
+    if v:
+        nat["destination"] = "VIP %s: -> %s" % (v.get("name"), flow_to(nxt))
+    # source NAT
+    st, ok, sd = rest_get(sess, "/api/v2/cmdb/system/settings" + vq)
+    r0 = sd.get("results") if isinstance(sd, dict) else None
+    central = isinstance(r0, dict) and r0.get("central-nat") == "enable"
+    pools = None
+
+    def pool_txt(pn):
+        nonlocal pools
+        if pools is None:
+            pools = {x.get("name"): x for x in fg_cmdb(sess, "ippool", vdom) or []}
+        out = []
+        for n in pn:
+            x = pools.get(n) or {}
+            out.append("%s (%s%s)" % (n, x.get("startip", "?"), "-" + x["endip"] if x.get("endip") and
+                                      x.get("endip") != x.get("startip") else "") if x else n)
+        return "IP pool " + ", ".join(out)
+
+    def egress(intfs):
+        out = []
+        for n in intfs:
+            s2, ok2, d2 = rest_get(sess, "/api/v2/cmdb/system/interface/" + urllib.parse.quote(n, safe="") + vq)
+            r2 = d2.get("results") if ok2 and isinstance(d2, dict) else None
+            r2 = r2[0] if isinstance(r2, list) and r2 else r2
+            a = str((r2 or {}).get("ip") or "").split() if isinstance(r2, dict) else []
+            out.append("%s address%s" % (n, " " + a[0] if a and a[0] != "0.0.0.0" else ""))
+        return "interface " + (", ".join(out) or "?")
+    if central:
+        nat["mode"] = "central NAT"
+        try:
+            sip, dip = ipaddress.ip_address(flow["src"]), ipaddress.ip_address(nxt["dst"] if v else flow["dst"])
+        except ValueError:
+            sip = dip = None
+        rule = None
+        if sip is not None:
+            addrs, grps = fg_cmdb(sess, "address", vdom), fg_cmdb(sess, "addrgrp", vdom)
+            m_s, m_d = fg_addr_match(sip, addrs, grps)[0], fg_addr_match(dip, addrs, grps)[0]
+            out_if = set(names(pol.get("dstintf")))
+            in_if = flow.get("srcintf") or ""
+            for r in fg_cmdb(sess, "central-snat-map", vdom) or []:
+                if r.get("status", "enable") != "enable":
+                    continue
+                si, di = names(r.get("srcintf")), names(r.get("dstintf"))
+                if in_if and si and "any" not in si and in_if not in si:
+                    continue
+                if out_if and di and "any" not in di and not out_if & set(di):
+                    continue
+                pr = str(r.get("protocol") or "0")
+                if pr not in ("0", "") and pr != {"tcp": "6", "udp": "17", "icmp": "1"}.get(flow["proto"], flow["proto"]):
+                    continue
+                if snat_hit(names(r.get("orig-addr")), sip, m_s, "all") and snat_hit(names(r.get("dst-addr")), dip, m_d, "all"):
+                    rule = r
+                    break
+        if rule is None:
+            nat["source"] = "not translated (no central SNAT rule matches)"
+        else:
+            nat["rule"] = "central SNAT %s" % rule.get("policyid")
+            pn = names(rule.get("nat-ippool"))
+            nat["source"] = ("not translated (nat disable)" if rule.get("nat", "enable") != "enable" else
+                             "-> " + (pool_txt(pn) if pn else egress(names(rule.get("dstintf")) or names(pol.get("dstintf")))))
+    else:
+        nat["mode"] = "policy NAT"
+        if pol.get("nat") != "enable":
+            nat["source"] = "not translated (nat disable on the policy)"
+        else:
+            pn = names(pol.get("poolname")) if pol.get("ippool") == "enable" else []
+            nat["source"] = "-> " + (pool_txt(pn) if pn else egress(names(pol.get("dstintf"))))
+    summary.append("NAT (%s%s): source %s%s" % (nat["mode"], ", " + nat["rule"] if nat.get("rule") else "", nat["source"],
+                                                "; destination " + nat["destination"] if v else "; destination not translated"))
+    # SSL inspection
+    dec = {"profile": str(pol.get("ssl-ssh-profile") or ""), "inspection_mode": str(pol.get("inspection-mode") or "")}
+    if pol.get("utm-status") not in (None, "enable"):
+        dec["result"] = "NOT decrypted (no security profiles on the policy)"
+    elif not dec["profile"] or dec["profile"] == "no-inspection":
+        dec["result"] = "NOT decrypted (no SSL inspection profile)"
+    else:
+        prof = fg_cmdb(sess, "ssl-ssh-profile/" + urllib.parse.quote(dec["profile"], safe=""), vdom)
+        prof = prof[0] if prof else {}
+        if not prof:
+            dec["result"] = "unknown (could not read profile %s)" % dec["profile"]
+        else:
+            allp = str((prof.get("ssl") or {}).get("inspect-all") or "disable")
+            https = prof.get("https") or {}
+            ports = [x for x in re.split(r"[\s,]+", str(https.get("ports") or "443")) if x]
+            port = str(flow.get("port") or "")
+            if allp != "disable":
+                mode = allp
+                dec["scope"] = "all ports"
+            elif not port or port in ports:
+                mode = str(https.get("status") or "disable")
+                dec["scope"] = "HTTPS port(s) " + ", ".join(ports)
+            else:
+                mode = "disable"
+                dec["scope"] = "port %s is not an inspected HTTPS port (%s)" % (port, ", ".join(ports))
+            dec["result"] = FG_SSL_TXT.get(mode, mode)
+            ex = as_list(prof.get("ssl-exempt"))
+            if ex and mode == "deep-inspection":
+                dec["exemptions"] = len(ex)
+                notes.append("SSL profile %s has %d exemption(s) (category / address); they are not evaluated here."
+                             % (dec["profile"], len(ex)))
+    summary.append("SSL inspection: %s%s%s" % (dec["result"], ", profile " + dec["profile"] if dec["profile"] else "",
+                                               " (%s)" % dec["scope"] if dec.get("scope") else ""))
+    return {"nat": nat, "decryption": dec}, summary, notes
 
 
 # ---- Policy search by name (PAN-OS security rules, FortiGate firewall policies) ----
@@ -3277,7 +3409,7 @@ def fg_snat(sess, v):
     summary, notes, verdict, test = [], [], None, None
     if dst:
         res, _, vd = fg_lookup(sess, ip, vdom, {"src": str(ip), "dst": str(dst), "port": port, "proto": proto,
-                                                "srcintf": v.get("srcintf") or ""}, refs=False)
+                                                "srcintf": v.get("srcintf") or ""}, refs=False, extra=False)
         pol = (res.get("flow_test") or {}).get("matched_policy") or {}
         notes += res.get("notes") or []
         test = {"policy_lookup": vd.get("label"), "matched_policy": pol.get("policyid")}
@@ -3318,6 +3450,32 @@ def fg_snat(sess, v):
     return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000), "verdict": verdict, "summary": summary,
             "request": "source NAT for %s%s%s" % (ip, " -> %s" % dst if dst else "", " (vdom %s)" % vdom if vdom else ""),
             "data": data}
+
+
+def fg_policy_match(sess, v):
+    """Firewall policy, NAT and SSL inspection the FortiGate applies to one flow."""
+    t0, vdom = time.time(), pstr(v.get("vdom"), "VDOM")
+    ip, dst, port, proto = snat_flow_args(dict(v, ip=v.get("src")), False)
+    if not dst:
+        raise ValueError("enter the destination IP")
+    flow = {"src": str(ip), "dst": str(dst), "port": port, "proto": proto,
+            "srcintf": pstr(v.get("srcintf"), "ingress interface")}
+    res, summary, verdict = fg_lookup(sess, ip, vdom, flow, False)
+    ft = res.get("flow_test") or {}
+    pol = ft.get("matched_policy") or {}
+    rows = [{"policy": "firewall policy", "rule": ("%s %s" % (pol.get("policyid"), "'%s'" % pol["name"] if pol.get("name") else "")).strip()
+             if pol else "(none)", "detail": {"accept": "allowed", "deny": "denied"}.get(pol.get("action"), verdict.get("label", ""))}]
+    n, d = ft.get("nat"), ft.get("decryption")
+    if n:
+        rows.append({"policy": "NAT", "rule": n.get("rule") or n.get("mode", ""),
+                     "detail": "source %s; destination %s" % (n.get("source"), n.get("destination") or "not translated")})
+    if d:
+        rows.append({"policy": "SSL inspection", "rule": d.get("profile") or "(none)",
+                     "detail": d.get("result", "") + (" · " + d["scope"] if d.get("scope") else "")})
+    data = {"entries": rows, "flow_test": ft, "notes": res.get("notes") or []}
+    return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000), "verdict": verdict, "summary": summary,
+            "request": "policy match %s -> %s%s %s%s" % (ip, dst, ":%d" % port if port else "", proto,
+                                                        " (vdom %s)" % vdom if vdom else ""), "data": data}
 
 
 def f5_snat_lookup(sess, v):
@@ -7117,7 +7275,7 @@ def fx_raw(sess, q):
 PAN_HANDLERS = {"pan_nat_rules": pan_nat_rules, "pan_static_routes": pan_static_routes, "pan_sessions": pan_sessions,
                 "pan_resources": pan_resources, "fg_resources": fg_resources,
                 "f5_perf": f5_perf, "f5_vs_top": f5_vs_top, "pan_app_traffic": pan_app_traffic,
-                "pan_snat": pan_snat, "pan_policy_match": pan_policy_match, "fg_snat": fg_snat, "f5_snat": f5_snat_lookup, "f5_conns": f5_conns,
+                "pan_snat": pan_snat, "pan_policy_match": pan_policy_match, "fg_policy_match": fg_policy_match, "fg_snat": fg_snat, "f5_snat": f5_snat_lookup, "f5_conns": f5_conns,
                 "f5_irules": f5_irules, "adv_config": lambda s_, v_: adv_config(s_, v_), "secdash": lambda s_, v_: secdash_run(s_, v_),
                 "sw_overview": sw_overview, "sw_insights": sw_insights, "sw_alerts": sw_alerts, "sw_nodes": sw_nodes, "sw_node_issues": sw_node_issues,
                 "sw_node": sw_node, "sw_iface_issues": sw_iface_issues, "sw_iface_top": sw_iface_top,
@@ -17476,7 +17634,7 @@ function renderIp(){const box=$("#iplookup");box.innerHTML="";const d=dev();if(!
       :fld("fc_if","Ingress interface (optional, auto from route)","port1")+fld("fc_vdom","VDOM (optional)","root"))+'</div>'+
   '<div class="row" style="margin-top:10px"><button class="primary" onclick="flowCheck()">Check flow</button></div>'+
   '<p class="muted" style="margin:8px 0 0">'+(pan?"Runs 'test security-policy-match' (as Device &gt; Test Policy Match), so Panorama-pushed rules are covered, then 'test nat-policy-match' and 'test decryption-policy-match' for the NAT and decryption rule of the same flow. Leave the zones blank to let the firewall evaluate all rules.":
-   "Runs FortiOS policy lookup (as Policy &amp; Objects &gt; Policy Lookup). Leave the ingress interface blank to use the interface of the route back to the source.")+
+   "Runs FortiOS policy lookup (as Policy &amp; Objects &gt; Policy Lookup); for an accept policy it also shows the NAT (VIP, policy NAT / IP pool or central SNAT) and the SSL inspection it applies. Leave the ingress interface blank to use the interface of the route back to the source.")+
   ' Read-only.</p></div>';return}
  let h='<div class="card" data-it="iplk"><h3>IP lookup · pools, nodes, virtual servers, data groups, local traffic policies</h3><div class="row3">'+fld("ip_ip","IP address","203.0.113.7");
  h+='</div><div style="margin-top:10px"><button class="primary" onclick="ipLookup()">Check</button></div></div>';
