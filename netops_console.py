@@ -7504,6 +7504,16 @@ def flow_fw_verdict(sess, sid, leg, proto, within, logs, log_src=True):
             ent_p = ent
         allowed, blocked = flow_log_reason(v, ent_p)
         blocked_pub = blocked
+        if lr.get("ok"):   # the verdict of the log is about this flow's port, and the newest session decides
+            nb = sum(1 for e in ent_p if flow_end_of(v, e)[1])
+            last = flow_end_of(v, ent_p[0]) if ent_p else None
+            pt = " on port %s" % leg["port"] if leg["port"] else ""
+            lr = dict(lr, verdict=(
+                {"label": "BLOCKED: the newest log entry%s is a block (%d of %d entries blocked)" % (pt, nb, len(ent_p)),
+                 "kind": "bad"} if last and last[1] else
+                {"label": "ALLOWED: the newest log entry%s passed%s" % (pt, " (%d older entr(ies) blocked)" % nb if nb else ""),
+                 "kind": "ok"} if last else
+                {"label": "no traffic for this flow%s in the log (%s)" % (pt, within), "kind": "info"}))
         if blocked:
             rules = collections.Counter(str(e.get("rule") or e.get("policy") or "") for e in ent_p if flow_end_of(v, e)[1])
             top = next((k for k, _ in rules.most_common() if k), "")
@@ -7943,10 +7953,13 @@ def flow_trace_pa_edge(sess, sid, legs, db, proto, within, logs, proxied):
 
 
 def flow_logs_seen(sess, sid, leg, within):
-    """With 'Also search logs': does the device's traffic log show this source -> destination?"""
+    """With 'Also search logs': does the device's traffic log show this source -> destination?
+    True / False, None when the log could not be read."""
     q = {"id": sid, "ip": leg["src"], "dest_ip": leg["dst"], "count": "5"}
     r = (do_pan_logs(dict(q, log_type="traffic", period=FLOW_PAN_PERIOD.get(within, "last-24-hrs")))
          if sess["vendor"] == "paloalto" else fg_auto_logs(do_fg_logs, dict(q, within=within)))
+    if not r.get("ok"):
+        return None
     return bool((r.get("data") or {}).get("entries"))
 
 
@@ -8222,6 +8235,33 @@ def do_flow_trace(b):
     for k, ls in f5out:
         fw_find(fws, ls, anchor=k, after=True, fallback=False)
     legs = L3
+    # 5. Every other connected firewall (all_fw, the portal): its own traffic log decides. One whose log shows this
+    #    flow is on the path and is tested like the others; one whose log does not is listed as checked, never tested
+    #    with a policy lookup (a firewall the flow does not reach would answer 'implicit deny').
+    others = []
+    if b.get("all_fw") and src and fws:
+        rest = [x for x in fws if not placed(x[0])]
+        cand = flow_dedupe([l for l in L1[:FLOW_MAX_LEGS] + L2[:FLOW_MAX_LEGS] + L3[:FLOW_MAX_LEGS] if l["src"]])
+
+        def scan(k, s_):
+            unread = False
+            for l in cand:
+                seen = flow_logs_seen(s_, k, l, within)
+                if seen:
+                    h = flow_fw_verdict(s_, k, l, proto, within, True, log_src=not (proxied and l["src"] == edge))[0]
+                    h[0]["details"] = ("On the path: its traffic log shows %s. " % flow_txt(l) + h[0]["details"])[:900]
+                    return h, l
+                unread = unread or seen is None
+            return [], "unread" if unread else ""
+        for (k, s_), (h, l) in zip(rest, pmap(rest, scan) if cand else []):
+            if isinstance(l, dict):
+                place(k, s_, s_["vendor"], [l], h)
+            else:
+                others.append({"device": s_.get("name") or s_["host"], "vendor": s_["vendor"], "seen": False,
+                               "result": "could not read its traffic log" if l == "unread" or l is None
+                               else "no traffic for this flow in its log (%s)" % within})
+        if not cand:
+            notes.append("The other firewalls were not searched: the destination address is not known.")
     # Only the devices on the path are shown: one that did not answer at all is left out (its place is unknown).
     for nd in [x for x in nodes if x["vendor"] != "nat" and x["hops"]
                and all(h["result"].startswith("NOT CHECKED") for h in x["hops"])]:
@@ -8236,6 +8276,8 @@ def do_flow_trace(b):
                  "are not taken into account.")
     if not logs:
         notes.append("Configuration only: tick 'Also search logs' to add the F5 WAF log and firewall traffic logs.")
+    if others:
+        notes.append("Also checked, not on this path: " + "; ".join("%s: %s" % (o["device"], o["result"]) for o in others))
     bad = [h for h in hops if h["state"] == "bad"]
     unk = [h for h in hops if h["state"] == "warn"]
     if bad:
@@ -8263,7 +8305,7 @@ def do_flow_trace(b):
                        "why_public": [h["reason_pub"] for h in hs if h.get("reason_pub")][:4],
                        "blocked_public": next((h.get("reason_pub", "") for h in hs if h["state"] == "bad"), "")})
     path = {"client": src or "client", "target": dst + (":" + port if port else ""), "proto": proto, "stages": stages,
-            "servers": [flow_to(l) for l in legs[:3]], "verdict": verdict["kind"]}
+            "servers": [flow_to(l) for l in legs[:3]], "verdict": verdict["kind"], "others": others}
     return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000), "path": path,
             "request": "flow trace %s -> %s%s/%s on %d device(s)" % (src or "?", dst, ":" + port if port else "", proto, len(sess)),
             "verdict": verdict, "summary": summary + notes,
