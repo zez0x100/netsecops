@@ -15360,13 +15360,13 @@ def llm_tools():
           "within": S("time range for events and logs", enum=list(FLOW_PAN_PERIOD))}, ["dst"])
     fws = [l for l, (_, s) in devs.items() if s["vendor"] in ("paloalto", "fortigate")]
     if fws:
-        tool("policy_check", "Can A reach B? On every connected firewall (%s) at once: searches its traffic log for "
-             "src -> dst (the firewalls whose log shows the flow are the ones it crosses, and their newest session says "
-             "whether it passes or is blocked, with the rule), then runs the policy test (PAN-OS 'test "
-             "security-policy-match', FortiGate policy lookup). With no port, the port in the logs is used. The verdict "
-             "comes from the logs when they show the flow; 'no policy matched' on a firewall with no traffic for the "
-             "flow means it most likely is not on the path, not that it blocks it. Use it for 'can A reach B', 'is "
-             "there a rule that allows A to B', 'is A blocked to B' between two IP addresses; it replaces separate log "
+        tool("policy_check", "Can A reach B? Searches the traffic log of every connected firewall (%s) at once for "
+             "src -> dst and returns where the flow is ALLOWED and where it is BLOCKED, with the rule, the number of "
+             "sessions, the last time and how the sessions ended. Only when no log shows the flow does it test the "
+             "policies. With no port, the port in the logs is used. Answer with just that: where it is allowed and "
+             "where it is blocked (device, rule, sessions, last time); put the firewalls without traffic in one line; "
+             "do not list them one by one and do not add policy verdicts of firewalls without traffic. Use it for "
+             "'can A reach B', 'is A allowed / blocked to B' between two IP addresses; it replaces separate log "
              "searches per firewall for that question." % ", ".join(fws),
              {"src": S("source IP"), "dst": S("destination IP"), "port": S("destination port (if the user gave none, "
                                                                           "leave it empty: the logs supply it)"),
@@ -15590,123 +15590,119 @@ def policy_check_logs(k, s, src, dst, within):
     return {"ok": True, "entries": out}
 
 
-def do_policy_check_all(b):
-    """Can src reach dst:port? Every connected firewall (or the one named): its traffic log first (a firewall whose log
-    shows the flow is on its path, and the newest session there says what really happens), then its policy verdict.
-    With no port, the port comes from the logs. A 'no policy matched' on a firewall whose log has no traffic for the
-    flow usually means the flow does not pass through it, so it is not reported as the block."""
-    t0 = time.time()
-    src, dst = str(parse_ip(b.get("src"), "Source IP")), str(parse_ip(b.get("dst"), "Destination IP"))
-    port = str(num(b.get("port"), 1, 65535, None, "port")) if str(b.get("port") or "").strip() else ""
-    proto = pstr(b.get("proto"), "protocol").lower() or "tcp"
-    within =str(b.get("within") or "last 24 hours").strip().lower()
-    if within not in FLOW_PAN_PERIOD:
-        raise ValueError("invalid time range")
-    logs = b.get("logs") is not False
-    want = str(b.get("device") or "").strip().lower()
+def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
+    """The traffic log of every connected firewall (or the one named) for src -> dst, in parallel ->
+    {port, port_from_logs, within, firewalls: [{sid, device, vendor, ok, error, sessions, allowed, blocked, newest,
+    newest_blocked, allowed_rules, blocked_rules, allowed_ended, blocked_why}]}.
+    With no port, the most frequent port in the logs is used. The newest session on a firewall says what happens now."""
+    want = str(device or "").strip().lower()
     with LOCK:
         fws = [(k, s) for k, s in SESSIONS.items() if s["vendor"] in ("paloalto", "fortigate")]
     if want:
         fws = [(k, s) for k, s in fws if want in str(s.get("name") or "").lower() or want == s["host"].lower()]
     if not fws:
         raise ValueError("no connected firewall%s: connect the Palo Alto / FortiGate first" % (" matches '%s'" % want if want else ""))
-    nm = lambda s: "%s (%s)" % (s.get("name") or s["host"], s["vendor"])
-    workers = min(8, len(fws))
-    lg = {}
-    if logs:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            lg = dict(zip([k for k, _ in fws], ex.map(lambda x: policy_check_logs(x[0], x[1], src, dst, within), fws)))
-    notes = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(fws))) as ex:
+        logs = list(ex.map(lambda x: policy_check_logs(x[0], x[1], src, dst, within), fws))
     port_from_logs = ""
     if not port:
-        ports = collections.Counter(e["port"] for L in lg.values() for e in L["entries"] if e["port"] not in ("", "0"))
+        ports = collections.Counter(e["port"] for L in logs for e in L["entries"] if e["port"] not in ("", "0"))
         if ports:
-            port_from_logs = port = ports.most_common(1)[0][0]
-            notes.append("No port was given: the policies were checked for port %s, the port in the traffic logs%s." % (
-                port, " (also seen: %s)" % ", ".join(p for p, _ in ports.most_common(6)[1:]) if len(ports) > 1 else ""))
+            port = port_from_logs = ports.most_common(1)[0][0]
+    out = []
+    for (k, s), L in zip(fws, logs):
+        ent = [e for e in L["entries"] if not port or e["port"] in ("", port)]
+        f = {"sid": k, "device": str(s.get("name") or s["host"]), "vendor": s["vendor"], "ok": L["ok"],
+             "error": L.get("error", ""), "sessions": len(ent)}
+        if ent:
+            ok_, bad = [e for e in ent if not e["blocked"]], [e for e in ent if e["blocked"]]
+            rules = lambda es: [r for r, _ in collections.Counter(e["rule"] for e in es if e["rule"]).most_common(3)]
+            ends = lambda es: ", ".join("%d %s" % (n, t) for t, n in collections.Counter(e["end"] for e in es).most_common(3))
+            n0 = ent[0]
+            f.update(allowed=len(ok_), blocked=len(bad), newest=n0["time"], newest_blocked=n0["blocked"],
+                     newest_rule=n0["rule"], allowed_rules=rules(ok_), blocked_rules=rules(bad),
+                     allowed_ended=ends(ok_), blocked_why=ends(bad),
+                     allowed_last=ok_[0]["time"] if ok_ else "", blocked_last=bad[0]["time"] if bad else "")
+        out.append(f)
+    return {"port": port, "port_from_logs": port_from_logs, "within": within, "firewalls": out}
 
-    def one(x):
-        k, s = x
-        if s["vendor"] == "paloalto" and not port and proto not in ("icmp", "1"):
-            r = {"ok": False, "error": "Palo Alto needs the destination port for the policy test (none given, none in the logs)"}
-        else:
+
+def do_policy_check_all(b):
+    """Can src reach dst:port? The traffic log of every connected firewall (or the one named) answers: where the
+    flow is allowed and where it is blocked. Only when no log shows the flow are the firewalls' policies tested."""
+    t0 = time.time()
+    src, dst = str(parse_ip(b.get("src"), "Source IP")), str(parse_ip(b.get("dst"), "Destination IP"))
+    port = str(num(b.get("port"), 1, 65535, None, "port")) if str(b.get("port") or "").strip() else ""
+    proto = pstr(b.get("proto"), "protocol").lower() or "tcp"
+    within = str(b.get("within") or "last 24 hours").strip().lower()
+    if within not in FLOW_PAN_PERIOD:
+        raise ValueError("invalid time range")
+    scan = flow_log_scan(src, dst, port, within, b.get("device"))
+    port = scan["port"]
+    fw = scan["firewalls"]
+    nm = lambda f: "%s (%s)" % (f["device"], f["vendor"])
+    rl = lambda f, rs: (" by %s %s" % ("rule" if f["vendor"] == "paloalto" else "policy", " / ".join(rs))) if rs else ""
+    seen = [f for f in fw if f["sessions"]]
+    quiet = [f for f in fw if f["ok"] and not f["sessions"]]
+    unread = [f for f in fw if not f["ok"]]
+    flow = "%s -> %s%s/%s" % (src, dst, ":" + port if port else "", proto)
+    summary, table = [], []
+    if scan["port_from_logs"]:
+        summary.append("No port was given: port %s is the port in the traffic logs." % port)
+    if seen:   # the logs answer: nothing else is needed
+        allowed = [f for f in seen if f["allowed"]]
+        blocked = [f for f in seen if f["blocked"]]
+        for f in allowed:
+            summary.append("ALLOWED in the traffic log of %s: %d session(s), last %s%s; ended: %s" % (
+                nm(f), f["allowed"], f["allowed_last"], rl(f, f["allowed_rules"]), f["allowed_ended"]))
+        for f in blocked:
+            summary.append("BLOCKED in the traffic log of %s: %d session(s), last %s%s; %s" % (
+                nm(f), f["blocked"], f["blocked_last"], rl(f, f["blocked_rules"]), f["blocked_why"]))
+        now_blk = [f for f in seen if f["newest_blocked"]]
+        verdict = ({"label": "BLOCKED on %s%s (traffic log)" % (", ".join(nm(f) for f in now_blk),
+                                                               "; allowed on " + ", ".join(nm(f) for f in seen if not f["newest_blocked"])
+                                                               if len(now_blk) < len(seen) else ""), "kind": "bad"} if now_blk else
+                   {"label": "ALLOWED on %s (traffic log)" % ", ".join(nm(f) for f in seen), "kind": "ok"})
+        for f in seen:
+            table.append({"device": nm(f), "result": "blocked" if f["newest_blocked"] else "allowed",
+                          "allowed_sessions": f["allowed"], "blocked_sessions": f["blocked"], "newest": f["newest"],
+                          "rule": f["newest_rule"],
+                          "ended": f["blocked_why"] if f["newest_blocked"] else f["allowed_ended"]})
+    else:   # no log shows the flow: what the policies would do (only an explicit allow / deny counts)
+        rows = []
+        for f in fw:
+            if f["vendor"] == "paloalto" and not port and proto not in ("icmp", "1"):
+                rows.append((f, {"label": "not tested: Palo Alto needs the destination port", "kind": "warn"}))
+                continue
             try:
-                r = do_ipcheck({"id": k, "ip": src, "peer": dst, "mode": "verdict", "role": "source", "port": port, "proto": proto})
+                r = do_ipcheck({"id": f["sid"], "ip": src, "peer": dst, "mode": "verdict", "role": "source", "port": port,
+                                "proto": proto})
             except (urllib.error.URLError, OSError, ValueError) as e:
                 r = {"ok": False, "error": str(getattr(e, "reason", e))}
-            except Exception as e:
-                r = {"ok": False, "error": "unexpected reply: %s: %s" % (type(e).__name__, e)}
-        vd = r.get("verdict") if isinstance(r.get("verdict"), dict) else {}
-        L = lg.get(k) or {"ok": None, "entries": []}
-        ent = [e for e in L["entries"] if not port or e["port"] in ("", port)]
-        row = {"device": nm(s), "policy": vd.get("label") or ("NOT CHECKED: " + str(r.get("error") or "no answer")),
-               "policy_kind": vd.get("kind") or "warn", "summary": list(r.get("summary") or []),
-               "notes": list((r.get("data") or {}).get("notes") or []), "flow_test": (r.get("data") or {}).get("flow_test")}
-        if L["ok"] is None:
-            row["log"] = "not searched"
-        elif not L["ok"]:
-            row["log"] = "could not read the traffic log: " + L["error"]
-        elif not ent:
-            row["log"] = "no traffic for this flow%s in the log (%s)" % (" on port " + port if port else "", within)
-        else:
-            nb = sum(1 for e in ent if e["blocked"])
-            top = collections.Counter(e["rule"] for e in ent if e["rule"]).most_common(1)
-            n0 = ent[0]
-            row.update(seen=len(ent), blocked=nb, newest_blocked=n0["blocked"], newest_rule=n0["rule"],
-                       top_rule=top[0][0] if top else "")
-            row["log"] = "%d session(s)%s, %d blocked; newest %s: %s%s, %s" % (
-                len(ent), " on port " + port if port else "", nb, n0["time"], n0["action"],
-                " by %s %s" % ("rule" if s["vendor"] == "paloalto" else "policy", n0["rule"]) if n0["rule"] else "", n0["end"])
-        return row
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        rows = list(ex.map(one, fws))
-    flow = "%s -> %s%s/%s" % (src, dst, ":" + port if port else "", proto)
-    seen = [r for r in rows if r.get("seen")]
-    lst = lambda rs: ", ".join(r["device"] for r in rs)
-    if seen:   # the logs show what really happens on the firewalls the flow crosses
-        blk = [r for r in seen if r["newest_blocked"]]
-        verdict = ({"label": "BLOCKED on %s (newest session in its traffic log is blocked%s)" % (
-                        lst(blk), ", rule " + blk[0]["newest_rule"] if blk[0]["newest_rule"] else ""), "kind": "bad"} if blk else
-                   {"label": "ALLOWED: the traffic log of %s shows it passing%s" % (
-                        lst(seen), " (rule %s)" % seen[0]["newest_rule"] if seen[0]["newest_rule"] else ""), "kind": "ok"})
-        for r in seen:
-            if r["policy_kind"] == "bad" and not r["newest_blocked"]:
-                notes.append("%s: the policy test says '%s' but its log shows the flow allowed; the test may have used "
-                             "another ingress interface / zone than the real traffic." % (r["device"], r["policy"]))
-        off = [r for r in rows if not r.get("seen") and r["policy_kind"] == "bad"]
-        if off:
-            notes.append("No traffic for this flow in the log of %s: its policy verdict (%s) only says what it would do; "
-                         "the flow most likely does not pass through it." % (lst(off), "; ".join(sorted({r["policy"] for r in off}))))
-    else:
-        explicit = [r for r in rows if r["policy_kind"] == "bad" and not re.search(r"NO (POLICY|RULE) MATCHED", r["policy"])]
-        allow = [r for r in rows if r["policy_kind"] == "ok"]
-        nomatch = [r for r in rows if re.search(r"NO (POLICY|RULE) MATCHED", r["policy"])]
-        failed = [r for r in rows if r["policy_kind"] not in ("ok", "bad")]
-        nolog = " No firewall log shows this flow (%s)." % within if logs else ""
-        if explicit:
-            verdict = {"label": "BLOCKED by a deny policy / rule on %s%s" % (lst(explicit), " (logs: no traffic)" if logs else ""), "kind": "bad"}
-        elif allow:
-            verdict = {"label": "ALLOWED by policy on %s%s" % (lst(allow), "; no traffic in the logs yet" if logs else ""), "kind": "ok"}
-        elif nomatch and not failed:
-            verdict = {"label": "NO FIREWALL HAS A POLICY FOR IT (implicit deny on %s)%s" % (lst(nomatch), "; no traffic in the logs" if logs else ""),
-                       "kind": "bad"}
-        else:
-            verdict = {"label": "NOT CONCLUSIVE: policy test failed on %s%s" % (lst(failed), "; no traffic in the logs" if logs else ""),
-                       "kind": "warn"}
-        if nomatch and (allow or explicit):
-            notes.append("'No policy matched' on %s: the flow most likely does not pass through it." % lst(nomatch))
-        if nolog:
-            notes.append(nolog.strip())
+            vd = r.get("verdict") if isinstance(r.get("verdict"), dict) else {}
+            rows.append((f, {"label": vd.get("label") or "NOT CHECKED: " + str(r.get("error") or "no answer"),
+                             "kind": vd.get("kind") or "warn"}))
+        nomatch = lambda v: re.search(r"NO (POLICY|RULE) MATCHED|INGRESS INTERFACE NOT FOUND", v["label"])
+        allow = [(f, v) for f, v in rows if v["kind"] == "ok"]
+        deny = [(f, v) for f, v in rows if v["kind"] == "bad" and not nomatch(v)]
+        summary.append("No firewall's traffic log shows this flow (%s). Policy tests instead:" % within)
+        summary += ["Policy allows it on %s: %s" % (nm(f), v["label"]) for f, v in allow]
+        summary += ["Policy denies it on %s: %s" % (nm(f), v["label"]) for f, v in deny]
+        verdict = ({"label": "NO TRAFFIC IN THE LOGS; policy allows it on %s" % ", ".join(nm(f) for f, _ in allow), "kind": "ok"}
+                   if allow else
+                   {"label": "NO TRAFFIC IN THE LOGS; policy denies it on %s" % ", ".join(nm(f) for f, _ in deny), "kind": "bad"}
+                   if deny else
+                   {"label": "NO TRAFFIC IN THE LOGS and no firewall has a policy for it", "kind": "warn"})
+        table = [{"device": nm(f), "result": "no traffic in the log", "policy_test": v["label"]} for f, v in allow + deny]
+    if quiet:
+        summary.append("No traffic for this flow in the log of: %s." % ", ".join(nm(f) for f in quiet))
+    if unread:
+        summary.append("Log not readable on: %s." % "; ".join("%s (%s)" % (nm(f), f["error"][:80]) for f in unread))
     if not port:
-        notes.append("No port was given and none was found in the logs: a port-specific rule may not match.")
-    # the table: one row per firewall, the columns a person reads (the summary above carries the same for the model)
-    table = [{"device": r["device"], "traffic_log": r["log"], "policy_test": r["policy"], "sessions": r.get("seen", 0),
-              "blocked_sessions": r.get("blocked", 0), "rule_in_log": r.get("top_rule", ""), "flow_test": r["flow_test"]}
-             for r in rows]
+        summary.append("No port was given and none was found in the logs.")
     return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000), "request": "policy check " + flow,
-            "verdict": verdict,
-            "summary": ["%s: log: %s; policy: %s" % (r["device"], r["log"], r["policy"]) for r in rows] + notes,
-            "data": {"firewalls": table, "port_from_logs": port_from_logs, "within": within}}
+            "verdict": verdict, "summary": summary,
+            "data": {"firewalls": table, "port_from_logs": scan["port_from_logs"], "within": within}}
 
 def llm_label(name, a):
     a = a if isinstance(a, dict) else {}
