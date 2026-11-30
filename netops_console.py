@@ -2479,8 +2479,14 @@ def pan_policy_match(sess, v):
     ft = res.get("flow_test") or {}
     rows = []
     mr = ft.get("matched_rule")
-    if mr is not None or verdict.get("kind") in ("ok", "bad", "warn"):
-        rows.append({"policy": "security", "rule": verdict.get("label", ""), "detail": ""})
+    if isinstance(mr, dict):
+        act = str(mr.get("action") or "")
+        rows.append({"policy": "security", "rule": mr.get("@name") or str(mr.get("#text") or "").split(";")[0].strip(),
+                     "detail": {"allow": "allowed"}.get(act, "blocked (%s)" % act if act else verdict.get("label", ""))})
+    elif isinstance(mr, str) and mr:
+        rows.append({"policy": "security", "rule": mr.split(";")[0].strip(), "detail": verdict.get("label", "")})
+    else:
+        rows.append({"policy": "security", "rule": "(none)", "detail": verdict.get("label", "")})
     nat, dec = ft.get("nat_rule") or {}, ft.get("decryption_rule") or {}
     if nat:
         rows.append({"policy": "NAT", "rule": nat.get("rule") or "(none)",
