@@ -10557,7 +10557,7 @@ def do_pan_logs(b):
         period = b.get("period") or "last-24-hrs"
         if lt not in PAN_LOG_TYPES or period not in PAN_LOG_PERIODS:
             raise ValueError("invalid log type or time range")
-        n = num(b.get("count"), 1, 500, 100, "max rows")
+        n = num(b.get("count"), 1, 1500, 100, "max rows")
         # addr.dst is the destination the client addressed; natdst is the translated (DNAT) destination.
         dtype = b.get("dest_type") or "either"
         if dtype not in ("either", "normal", "dnat"):
@@ -10689,7 +10689,7 @@ def do_fg_logs(b):
         src = b.get("log_source") or "disk"
         if src not in FG_LOG_SOURCES:
             raise ValueError("invalid log source")
-        n = num(b.get("count"), 1, 1000, 500, "max rows")
+        n = num(b.get("count"), 1, 1500, 500, "max rows")
         cutoff = cutoff_epoch(b)
         no_time = 0
         vdom = pstr(b.get("vdom"), "VDOM")
@@ -10706,15 +10706,25 @@ def do_fg_logs(b):
         else:
             searches = [("srcip", [("srcip", ip)]), ("dstip", [("dstip", ip)])]
         def fetch(conds):
-            q = [("rows", str(n))] + [("filter", "%s==%s" % c) for c in conds]
-            if vdom:
-                q.append(("vdom", vdom))
+            """Up to n rows, read in pages of 1000 (FortiOS may not return more in one request)."""
             audit(sess, "traffic log search %s" % (" ".join("%s %s" % c for c in conds) or "(unfiltered)"))
-            st, ok, data = rest_get(sess, "/api/v2/log/%s/traffic/forward?%s" % (src, urllib.parse.urlencode(q)))
-            res = data.get("results") if ok and isinstance(data, dict) else None
-            if isinstance(res, dict):
-                res = [res]
-            return st, data, ([e for e in res if isinstance(e, dict)] if isinstance(res, list) else None)
+            out, st, data = None, None, None
+            for start in range(0, n, 1000):
+                rows = min(1000, n - start)
+                q = ([("start", str(start))] if start else []) + [("rows", str(rows))] +                     [("filter", "%s==%s" % c) for c in conds]
+                if vdom:
+                    q.append(("vdom", vdom))
+                st, ok, data = rest_get(sess, "/api/v2/log/%s/traffic/forward?%s" % (src, urllib.parse.urlencode(q)))
+                res = data.get("results") if ok and isinstance(data, dict) else None
+                if isinstance(res, dict):
+                    res = [res]
+                if not isinstance(res, list):
+                    break   # a later page that fails keeps the rows already read
+                res = [e for e in res if isinstance(e, dict)]
+                out = (out or []) + res
+                if len(res) < rows:
+                    break
+            return st, data, out
 
         for field, conds in searches:
             is_net = any(isinstance(v, (ipaddress.IPv4Network, ipaddress.IPv6Network)) for _, v in conds)
@@ -17391,14 +17401,14 @@ function renderAppsec(){const box=$("#appsec");box.innerHTML="";const d=dev();if
   h+='<div data-it="logs"><div class="grp">Log search (threat / URL / traffic)</div><div class="row3">'+fld("pl_ip","IP or subnet (src or dst)","203.0.113.7 or 10.2.64.0/24")+fld("pl_dst","Destination IP or subnet (optional)","198.51.100.0/24")+sel("pl_dtype","Destination is",["either","normal destination","DNAT (translated) destination"],"either")+
   sel("pl_type","Log type",["threat","url","traffic"],"threat")+
   sel("pl_period","Time range",["last-15-minutes","last-hour","last-6-hrs","last-12-hrs","last-24-hrs","last-7-days","last-30-days"],"last-24-hrs")+
-  fld("pl_n","Max rows","100","100")+sel("pl_blocked","Show",["all entries","blocked only","allowed only"],"blocked only")+
+  fld("pl_n","Max rows (up to 1500)","1500","1500")+sel("pl_blocked","Show",["all entries","blocked only","allowed only"],"blocked only")+
   '</div><div style="margin-top:8px"><button class="primary" onclick="panLogs()">Search logs</button></div>'+
   '<p class="muted" style="margin:8px 0 0">URL category lookup: Troubleshooting → URL category lookup.</p></div>'}
  if(v==="fortigate"){
   h+='<div data-it="logs"><div class="grp">Traffic log search (is this IP being blocked?)</div><div class="row3">'+fld("fl_ip","IP or subnet (src or dst)","203.0.113.7 or 10.2.64.0/24")+
   fld("fl_dst","Destination IP or subnet (optional)","198.51.100.0/24")+
   sel("fl_dtype","Destination is",["either","normal destination","DNAT (translated) destination"],"either")+
-  sel("fl_src","Log source",["disk","memory","fortianalyzer"],"disk")+fld("fl_n","Max rows per direction","500","500")+wsel("fl_w")+
+  sel("fl_src","Log source",["disk","memory","fortianalyzer"],"disk")+fld("fl_n","Max rows per direction (up to 1500)","1500","1500")+wsel("fl_w")+
   sel("fl_blocked","Show",["all entries","blocked only","allowed only"],"blocked only")+fld("fl_vdom","VDOM (optional)","root")+
   '</div><div style="margin-top:8px"><button class="primary" onclick="fgLogs()">Search traffic logs</button></div></div>'}
  if(v==="f5")h+='<div data-it="syncrev"><div class="grp">Config sync · changes made here and whether the peer has them</div><div class="row3">'+
