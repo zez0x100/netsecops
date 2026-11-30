@@ -16148,6 +16148,7 @@ a.dl{color:var(--mint);display:inline-block;margin-bottom:8px}
 #advdev .card{font-size:13px;overflow-x:auto}#advdev th{position:static}
 /* ---- Operations dashboard ---- */
 #fwbv{position:fixed;inset:0;z-index:56;background:var(--bg);color:var(--text);overflow:auto;padding-bottom:24px}#fwbv[hidden]{display:none}
+.ftoth{margin:8px 0 12px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px;color:var(--dim)}.ftoth b{display:block;color:var(--text);margin-bottom:4px}.ftod{color:var(--text);font-weight:600}
 #ftv{position:fixed;inset:0;z-index:57;background:var(--bg);color:var(--text);overflow:auto;padding-bottom:24px}#ftv[hidden]{display:none}
 #ftbody{max-width:1400px;margin:0 auto;padding:16px 20px;display:grid;gap:16px}#ftbody .card{margin:0}
 #fwbv .swbox{background:var(--panel)}.fwbpad{padding:10px 20px 0}#fwbv .swg3.fwbpad,#fwbv .swg2.fwbpad{margin-top:0}
@@ -16717,7 +16718,8 @@ function renderFlow(){const box=$("#flowtrace"),ok=devices.some(d=>["f5","paloal
   fld("ft_port","Destination port (optional)","443")+
   '<div><label>Protocol</label><select id="ft_proto"><option>tcp</option><option>udp</option><option>icmp</option></select></div>'+
   '<div><label>Events / logs time range</label><select id="ft_within"><option>last 15 minutes</option><option>last hour</option><option>last 6 hours</option><option>last 12 hours</option><option selected>last 24 hours</option></select></div></div>'+
-  '<div class="chk"><input type="checkbox" id="ft_logs"><span>Also search logs (F5 WAF log, Palo Alto / FortiGate traffic logs). Slower: up to a few minutes.</span></div>'+
+  '<div class="chk"><input type="checkbox" id="ft_logs" checked><span>Also search logs (F5 WAF log, Palo Alto / FortiGate traffic logs): the newest entry on the port decides. Slower: up to a few minutes.</span></div>'+
+  '<div class="chk"><input type="checkbox" id="ft_all" checked><span>Check every connected firewall: one not on the routed path joins it when its traffic log shows the flow; the others are listed as checked.</span></div>'+
   '<div class="row" style="margin-top:10px"><button class="primary" onclick="flowTrace()">Trace flow</button></div>'+
   '<details style="margin-top:10px" ontoggle="if(this.open)natLoad()"><summary class="muted" style="cursor:pointer">Upstream NAT (optional): public → private IP in front of the firewall</summary>'+
   '<textarea id="nat_text" rows="5" spellcheck="false" style="width:100%;margin-top:8px;font-family:Consolas,monospace" placeholder="203.0.113.10 10.20.1.15   # shop"></textarea>'+
@@ -16739,9 +16741,9 @@ async function vipLoad(){const r=await api("/api/vipmap",{});if(r.ok){$("#vip_te
 async function vipSave(){const m=$("#vip_msg"),r=await api("/api/vipmap",{set:true,text:$("#vip_text").value});
  m.className=r.ok?"ok":"bad";m.textContent=r.ok?"saved · "+r.count+" row(s)":"error: "+r.error;if(r.ok)$("#vip_text").value=r.text}
 async function flowTrace(){if(!g("ft_dst").trim())return show({ok:false,error:"enter the destination IP or hostname"},"flow trace");
- setBusy("flow trace on "+devices.length+" device(s)"+($("#ft_logs").checked?" + logs (up to a few minutes)":""));
+ const all=$("#ft_all").checked;setBusy("flow trace on "+devices.length+" device(s)"+($("#ft_logs").checked||all?" + logs (up to a few minutes)":""));
  show(await api("/api/flowtrace",{src:g("ft_src").trim(),dst:g("ft_dst").trim(),port:g("ft_port"),proto:g("ft_proto"),
-  within:g("ft_within"),logs:$("#ft_logs").checked}),"flow trace (all devices)")}
+  within:g("ft_within"),logs:$("#ft_logs").checked,all_fw:all}),"flow trace (all devices)")}
 // ---- Devices sidebar: one coloured bar per device; F5 / FortiGate / Palo Alto open into sections whose items
 // show just that tool on the right. Other vendors keep their full page. Colours are per device on this PC (localStorage).
 const DCOL=[["#1a73e8","#fff"],["#188038","#fff"],["#fa903e","#202124"],["#9334e6","#fff"],["#d93025","#fff"],["#007b83","#fff"],
@@ -17226,6 +17228,8 @@ function renderOut(){const box=$("#pretty");box.textContent="";if(!last)return;
  {const bb=boardBackNode();if(bb)box.appendChild(bb)}
  if(last.error){box.appendChild(mk("div","bad",last.error));return}
  if(last.path&&Array.isArray(last.path.stages))box.appendChild(flowDiagram(last.path));
+ if(last.path&&Array.isArray(last.path.others)&&last.path.others.length){const o=mk("div","ftoth");o.appendChild(mk("b",null,"Other firewalls checked (not on this path)"));
+  last.path.others.forEach(x=>{const r=mk("div");r.appendChild(mk("span","ftod",x.device));r.appendChild(document.createTextNode(" · "+x.result));o.appendChild(r)});box.appendChild(o)}
  box.classList.toggle("tall",!!(last.dashboard||last.secdash||last.swins||last.charts||last.acc||last.tiles||last.bars));
  if(Array.isArray(last.tiles)&&last.tiles.length)box.appendChild(tilesNode(last.tiles));
  if(Array.isArray(last.charts)&&last.charts.length&&last.bars)box.appendChild(chartsNode(last.charts,last.heat));
