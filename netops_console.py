@@ -15595,10 +15595,11 @@ def do_policy_check_all(b):
     shows the flow is on its path, and the newest session there says what really happens), then its policy verdict.
     With no port, the port comes from the logs. A 'no policy matched' on a firewall whose log has no traffic for the
     flow usually means the flow does not pass through it, so it is not reported as the block."""
+    t0 = time.time()
     src, dst = str(parse_ip(b.get("src"), "Source IP")), str(parse_ip(b.get("dst"), "Destination IP"))
     port = str(num(b.get("port"), 1, 65535, None, "port")) if str(b.get("port") or "").strip() else ""
     proto = pstr(b.get("proto"), "protocol").lower() or "tcp"
-    within = str(b.get("within") or "last 24 hours").strip().lower()
+    within =str(b.get("within") or "last 24 hours").strip().lower()
     if within not in FLOW_PAN_PERIOD:
         raise ValueError("invalid time range")
     logs = b.get("logs") is not False
@@ -15698,9 +15699,14 @@ def do_policy_check_all(b):
             notes.append(nolog.strip())
     if not port:
         notes.append("No port was given and none was found in the logs: a port-specific rule may not match.")
-    return {"ok": True, "status": 200, "request": "policy check " + flow, "verdict": verdict,
+    # the table: one row per firewall, the columns a person reads (the summary above carries the same for the model)
+    table = [{"device": r["device"], "traffic_log": r["log"], "policy_test": r["policy"], "sessions": r.get("seen", 0),
+              "blocked_sessions": r.get("blocked", 0), "rule_in_log": r.get("top_rule", ""), "flow_test": r["flow_test"]}
+             for r in rows]
+    return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000), "request": "policy check " + flow,
+            "verdict": verdict,
             "summary": ["%s: log: %s; policy: %s" % (r["device"], r["log"], r["policy"]) for r in rows] + notes,
-            "data": {"firewalls": rows, "port_from_logs": port_from_logs, "within": within}}
+            "data": {"firewalls": table, "port_from_logs": port_from_logs, "within": within}}
 
 def llm_label(name, a):
     a = a if isinstance(a, dict) else {}
