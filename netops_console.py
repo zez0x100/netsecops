@@ -85,7 +85,7 @@ LOCK = threading.Lock()
 PARAM_RE = re.compile(r'^[A-Za-z0-9_.:/~ \-]{1,64}$')
 HOST_RE = re.compile(r'^[A-Za-z0-9.\-:\[\]]{1,253}$')
 # Some <test> commands act on the device (e.g. <test><vpn> starts IKE negotiation).
-PAN_SAFE_TESTS = {"security-policy-match", "nat-policy-match", "routing", "url"}
+PAN_SAFE_TESTS = {"security-policy-match", "nat-policy-match", "decryption-policy-match", "routing", "url"}
 
 
 def P(name, label, placeholder="", default="", required=True, choices=None):
@@ -188,6 +188,15 @@ CATALOG = {
                     P("proto", "Protocol: tcp, udp or icmp", "tcp", "tcp", required=False),
                     P("from", "Source zone (optional)", "trust", required=False),
                     P("to", "Destination zone (optional)", "untrust", required=False),
+                    P("vsys", "vsys", "vsys1", "vsys1")]},
+        {"id": "polmatch", "group": "Policy", "label": "Policy match for a flow (security, NAT and decryption rule the "
+         "firewall uses)", "handler": "pan_policy_match",
+         "params": [P("src", "Source IP", "10.1.1.10"), P("dst", "Destination IP", "203.0.113.10"),
+                    P("port", "Destination port (optional)", "443", required=False),
+                    P("proto", "Protocol: tcp, udp or icmp", "tcp", "tcp", required=False),
+                    P("from", "Source zone (optional)", "trust", required=False),
+                    P("to", "Destination zone (optional)", "untrust", required=False),
+                    P("category", "URL category (optional, for decryption rules)", "financial-services", required=False),
                     P("vsys", "vsys", "vsys1", "vsys1")]},
         {"id": "ipsec", "group": "VPN", "label": "IPsec tunnels (state, peers, encryption)", "cmd": "<show><vpn><flow></flow></vpn></show>"},
         {"id": "ikesa", "group": "VPN", "label": "IKE SAs (phase 1 per gateway)", "cmd": "<show><vpn><ike-sa></ike-sa></vpn></show>"},
@@ -2334,10 +2343,157 @@ def pan_lookup(sess, ip, vsys, flow, refs=True):
                 verdict = {"label": "MATCHED rule '%s' (action: %s)" % (name, act or "unknown"), "kind": "info"}
             summary.insert(0, "Flow %s -> %s port %s proto %s: rule '%s', action '%s'" % (
                 flow["src"], flow["dst"], flow["port"] or "-", flow["proto"], name, act))
+        if not err:   # the NAT and decryption rules the same flow uses
+            extra, s2, n2 = pan_flow_extra(sess, vsys, flow, flow.get("category") or "")
+            res["flow_test"].update({"nat_rule": extra.get("nat"), "decryption_rule": extra.get("decryption")})
+            summary.extend(s2)
+            notes.extend(n2)
     res["notes"] = notes
     if verdict is None:
         verdict = {"label": "%d RULE(S) REFERENCE THIS %s" % (len(rules), ("SUBNET" if isinstance(ip, (ipaddress.IPv4Network, ipaddress.IPv6Network)) else "IP")), "kind": "info"}
     return res, summary, verdict
+
+
+# ---- Palo Alto: NAT and decryption rule the firewall uses for a flow (test nat- / decryption-policy-match) ----------
+def pan_rulebase(sess, vsys, kind):
+    """(scope, rule element) of the nat / decryption rulebase, in the order PAN-OS evaluates them."""
+    out = []
+    for label, xp in [("shared-pre", "/config/shared/pre-rulebase/" + kind), ("local", pan_base(vsys) + "/rulebase/" + kind),
+                      ("shared-post", "/config/shared/post-rulebase/" + kind)]:
+        node = pan_section(sess, xp, "rules")
+        out.extend((label, e) for e in (node.findall("entry") if node is not None else []))
+    return out
+
+
+def pan_test_match(sess, kind, flow, extra=None):
+    """<test><KIND-policy-match> for a flow -> (rule name or '', action text or '', error or None).
+    When the firewall rejects optional fields (older PAN-OS), the test runs again without them."""
+    fields = [("from", flow.get("from")), ("to", flow.get("to")), ("source", flow["src"]), ("destination", flow["dst"]),
+              ("destination-port", flow.get("port")), ("protocol", flow.get("proto"))] + list(extra or [])
+    tag = kind + "-policy-match"
+    err = None
+    for drop in ((), ("destination-port", "protocol"), ("destination-port", "protocol", "category")):
+        if drop and not any(k in drop and v not in (None, "") for k, v in fields):
+            continue   # nothing more to leave out
+        cmd = "<test><%s>" % tag + "".join("<%s>%s</%s>" % (k, xml_escape(str(v)), k) for k, v in fields
+                                            if v not in (None, "") and k not in drop) + "</%s></test>" % tag
+        st, raw = http(sess, "POST", "/api/", {"X-PAN-KEY": sess["key"], "Content-Type": "application/x-www-form-urlencoded"},
+                       urllib.parse.urlencode({"type": "op", "cmd": cmd}).encode(), 30)
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError:
+            root = None
+        if root is not None and root.get("status") == "success":
+            e = root.find(".//rules/entry")
+            e = root.find(".//entry") if e is None else e
+            if e is not None:
+                name = e.get("name") or (e.text or "").split(";")[0].strip()
+                return name, (e.findtext("action") or "").strip().lower(), None
+            txt = " ".join(t.strip() for t in root.itertext() if t.strip())
+            m = re.search(r"rule:?\s*'([^']+)'(?:.*?action:?\s*([\w-]+))?", txt, re.I | re.S)
+            return (m.group(1), (m.group(2) or "").lower(), None) if m else ("", "", None)
+        err = err or (" ".join(t.strip() for t in root.itertext() if t.strip())[:300] if root is not None else "HTTP %s" % st)
+        if root is None:
+            break
+    return "", "", err
+
+
+def pan_nat_desc(e):
+    """Plain text of what a NAT rule does: source and destination translation."""
+    out = []
+    st = e.find("source-translation")
+    if st is not None:
+        dipp, dip, sip = st.find("dynamic-ip-and-port"), st.find("dynamic-ip"), st.find("static-ip")
+        if dipp is not None and dipp.find("interface-address") is not None:
+            ia = dipp.find("interface-address")
+            out.append("source -> interface %s address%s" % (ia.findtext("interface") or "?",
+                                                            " " + ia.findtext("ip") if ia.findtext("ip") else ""))
+        elif dipp is not None:
+            out.append("source -> %s (dynamic IP and port)" % ", ".join(pan_members(dipp.find("translated-address"))))
+        elif dip is not None:
+            out.append("source -> %s (dynamic IP)" % ", ".join(pan_members(dip.find("translated-address"))))
+        elif sip is not None:
+            out.append("source -> %s (static%s)" % (sip.findtext("translated-address") or "?",
+                                                    ", bi-directional" if sip.findtext("bi-directional") == "yes" else ""))
+    for tag, label in (("destination-translation", "destination"), ("dynamic-destination-translation", "destination (dynamic)")):
+        dt = e.find(tag)
+        if dt is not None:
+            port = dt.findtext("translated-port")
+            out.append("%s -> %s%s" % (label, dt.findtext("translated-address") or "?", ":" + port if port else ""))
+    return "; ".join(out) or "no translation (the addresses are kept)"
+
+
+PAN_DECRYPT_TXT = {"decrypt": "decrypted", "no-decrypt": "NOT decrypted", "decrypt-and-forward": "decrypted and forwarded"}
+
+
+def pan_flow_extra(sess, vsys, flow, category=""):
+    """NAT and decryption rule the firewall uses for the flow -> ({nat, decryption}, summary lines, notes)."""
+    out, summary, notes, cfg = {}, [], [], {}
+    for kind in ("nat", "decryption"):
+        name, act, err = pan_test_match(sess, kind, flow, [("category", category)] if kind == "decryption" else None)
+        row = {"rule": name or None}
+        out[kind] = row
+        if err:
+            row["error"] = err
+            notes.append("%s-policy-match was rejected: %s" % (kind, err))
+            summary.append("%s rule: lookup failed" % ("NAT" if kind == "nat" else "Decryption"))
+            continue
+        if not name:
+            summary.append("NAT rule: none matches (source and destination are not translated)" if kind == "nat" else
+                           "Decryption rule: none matches (the traffic is not decrypted)")
+            continue
+        if kind not in cfg:
+            cfg[kind] = {}
+            for sc, e in pan_rulebase(sess, vsys, kind):
+                cfg[kind].setdefault(e.get("name"), (sc, e))
+        sc, e = cfg[kind].get(name, (None, None))
+        if sc:
+            row["scope"] = sc
+        if kind == "nat":
+            row["translation"] = pan_nat_desc(e) if e is not None else "(rule not in the running config read here)"
+            summary.append("NAT rule '%s': %s" % (name, row["translation"]))
+            continue
+        act = act or ((e.findtext("action") or "").strip().lower() if e is not None else "")
+        typ = e.find("type") if e is not None else None
+        row["action"] = act or "unknown"
+        row["type"] = typ[0].tag if typ is not None and len(typ) else ""
+        row["profile"] = (e.findtext("profile") or "") if e is not None else ""
+        summary.append("Decryption rule '%s': %s%s%s" % (
+            name, PAN_DECRYPT_TXT.get(act, "action " + (act or "unknown")),
+            " (%s)" % row["type"] if row["type"] else "", ", profile " + row["profile"] if row["profile"] else ""))
+    if not category:
+        notes.append("Decryption was tested without a URL category: rules that match on a category may not show; "
+                     "enter the category for those.")
+    return out, summary, notes
+
+
+def pan_policy_match(sess, v):
+    """Security, NAT and decryption rule the firewall uses for one flow (as Device > Troubleshooting > Policy Match)."""
+    t0, vsys = time.time(), v.get("vsys") or "vsys1"
+    ip, dst, port, proto = snat_flow_args(dict(v, ip=v.get("src")), True)
+    if not dst:
+        raise ValueError("enter the destination IP")
+    flow = {"src": str(ip), "dst": str(dst), "port": port, "proto": proto, "from": pstr(v.get("from"), "from zone"),
+            "to": pstr(v.get("to"), "to zone"), "category": pstr(v.get("category"), "URL category")}
+    res, summary, verdict = pan_lookup(sess, ip, vsys, flow, False)
+    ft = res.get("flow_test") or {}
+    rows = []
+    mr = ft.get("matched_rule")
+    if mr is not None or verdict.get("kind") in ("ok", "bad", "warn"):
+        rows.append({"policy": "security", "rule": verdict.get("label", ""), "detail": ""})
+    nat, dec = ft.get("nat_rule") or {}, ft.get("decryption_rule") or {}
+    if nat:
+        rows.append({"policy": "NAT", "rule": nat.get("rule") or "(none)",
+                     "detail": nat.get("error") or nat.get("translation") or "no translation"})
+    if dec:
+        rows.append({"policy": "decryption", "rule": dec.get("rule") or "(none)",
+                     "detail": dec.get("error") or ("%s%s%s" % (PAN_DECRYPT_TXT.get(dec.get("action"), dec.get("action") or ""),
+                                                                 " · " + dec["type"] if dec.get("type") else "",
+                                                                 " · profile " + dec["profile"] if dec.get("profile") else "")
+                                                     if dec.get("rule") else "not decrypted")})
+    data = {"entries": rows, "flow_test": ft, "notes": res.get("notes") or []}
+    return dict(pan_result("policy match %s -> %s%s proto %s (vsys %s)" % (ip, dst, ":%d" % port if port else "", proto, vsys),
+                           data, t0), verdict=verdict, summary=summary)
 
 
 # ---- FortiGate: references in policy + allow/block verdict for a flow -------
@@ -6955,7 +7111,7 @@ def fx_raw(sess, q):
 PAN_HANDLERS = {"pan_nat_rules": pan_nat_rules, "pan_static_routes": pan_static_routes, "pan_sessions": pan_sessions,
                 "pan_resources": pan_resources, "fg_resources": fg_resources,
                 "f5_perf": f5_perf, "f5_vs_top": f5_vs_top, "pan_app_traffic": pan_app_traffic,
-                "pan_snat": pan_snat, "fg_snat": fg_snat, "f5_snat": f5_snat_lookup, "f5_conns": f5_conns,
+                "pan_snat": pan_snat, "pan_policy_match": pan_policy_match, "fg_snat": fg_snat, "f5_snat": f5_snat_lookup, "f5_conns": f5_conns,
                 "f5_irules": f5_irules, "adv_config": lambda s_, v_: adv_config(s_, v_), "secdash": lambda s_, v_: secdash_run(s_, v_),
                 "sw_overview": sw_overview, "sw_insights": sw_insights, "sw_alerts": sw_alerts, "sw_nodes": sw_nodes, "sw_node_issues": sw_node_issues,
                 "sw_node": sw_node, "sw_iface_issues": sw_iface_issues, "sw_iface_top": sw_iface_top,
@@ -17313,7 +17469,7 @@ function renderIp(){const box=$("#iplookup");box.innerHTML="";const d=dev();if(!
   (pan?fld("fc_from","From zone (optional)","trust")+fld("fc_to","To zone (optional)","untrust")+fld("fc_vsys","vsys","vsys1","vsys1")
       :fld("fc_if","Ingress interface (optional, auto from route)","port1")+fld("fc_vdom","VDOM (optional)","root"))+'</div>'+
   '<div class="row" style="margin-top:10px"><button class="primary" onclick="flowCheck()">Check flow</button></div>'+
-  '<p class="muted" style="margin:8px 0 0">'+(pan?"Runs 'test security-policy-match' (as Device &gt; Test Policy Match), so Panorama-pushed rules are covered. Leave the zones blank to let the firewall evaluate all rules.":
+  '<p class="muted" style="margin:8px 0 0">'+(pan?"Runs 'test security-policy-match' (as Device &gt; Test Policy Match), so Panorama-pushed rules are covered, then 'test nat-policy-match' and 'test decryption-policy-match' for the NAT and decryption rule of the same flow. Leave the zones blank to let the firewall evaluate all rules.":
    "Runs FortiOS policy lookup (as Policy &amp; Objects &gt; Policy Lookup). Leave the ingress interface blank to use the interface of the route back to the source.")+
   ' Read-only.</p></div>';return}
  let h='<div class="card" data-it="iplk"><h3>IP lookup · pools, nodes, virtual servers, data groups, local traffic policies</h3><div class="row3">'+fld("ip_ip","IP address","203.0.113.7");
