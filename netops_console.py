@@ -10863,6 +10863,17 @@ def pan_waf_posture(sess, vsys):
     return findings, inv, notes
 
 
+LOG_ACTION_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+
+
+def log_action_arg(b):
+    """The log search's exact action filter ('' for none): deny, drop, reset-both, accept, close, timeout..."""
+    act = str(b.get("action") or "").strip().lower()
+    if act and not LOG_ACTION_RE.match(act):
+        raise ValueError("invalid action")
+    return act
+
+
 def do_pan_logs(b):
     sess = SESSIONS.get(b.get("id"))
     if not sess or sess["vendor"] != "paloalto":
@@ -10871,8 +10882,9 @@ def do_pan_logs(b):
     try:
         ip = parse_ip_or_net(b.get("ip"), "IP address / subnet") if str(b.get("ip") or "").strip() else ""
         dest = parse_ip_or_net(b.get("dest_ip"), "Destination IP / subnet") if str(b.get("dest_ip") or "").strip() else ""
-        if not ip and not dest:
-            raise ValueError("enter an IP address and/or a destination IP")
+        act = log_action_arg(b)
+        if not ip and not dest and not (act or b.get("blocked") is True or b.get("allowed") is True):
+            raise ValueError("enter an IP address or a destination IP, or choose an action")
         lt = b.get("log_type") or "threat"
         period = b.get("period") or "last-24-hrs"
         if lt not in PAN_LOG_TYPES or period not in PAN_LOG_PERIODS:
@@ -10893,9 +10905,13 @@ def do_pan_logs(b):
             addr_q = "(addr.src in %s) and %s" % (ip, dq)
         elif dest:
             addr_q = dq
-        else:
+        elif ip:
             addr_q = "(addr in %s)" % ip
-        query = "%s and (receive_time in %s)" % (addr_q, period)
+        else:
+            addr_q = ""   # by action only
+        query = " and ".join(x for x in (addr_q, "(receive_time in %s)" % period) if x)
+        if act:
+            query += " and (action eq %s)" % act
         if b.get("blocked") is True:
             query += " and (action neq allow) and (action neq alert)"
         elif b.get("allowed") is True:
@@ -10959,7 +10975,8 @@ def do_pan_logs(b):
                                            ", ".join("%s (%d)" % kv for kv in top)))
     return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000), "request": "log query " + query,
             "verdict": {"label": "%d %s LOG ENTRIES for %s" % (
-                            len(entries), lt.upper(), "%s -> %s" % (ip, dest) if ip and dest else ip or dest),
+                            len(entries), lt.upper(), "%s -> %s" % (ip, dest) if ip and dest else ip or dest or
+                            "action %s" % (act or ("blocked" if b.get("blocked") is True else "allowed"))),
                         "kind": "bad" if any(re.match(r"(?i)(deny|denied|drop|dropped|block|blocked|block-.*|reset.*|"
                                                       r"blackhole|sinkhole)$", str(e.get("action") or ""))
                                              for e in entries_src)
@@ -11004,8 +11021,9 @@ def do_fg_logs(b):
     try:
         ip = parse_ip_or_net(b.get("ip"), "IP address / subnet") if str(b.get("ip") or "").strip() else ""
         dest = parse_ip_or_net(b.get("dest_ip"), "Destination IP / subnet") if str(b.get("dest_ip") or "").strip() else ""
-        if not ip and not dest:
-            raise ValueError("enter an IP address and/or a destination IP")
+        act = log_action_arg(b)
+        if not ip and not dest and not (act or b.get("blocked") is True or b.get("allowed") is True):
+            raise ValueError("enter an IP address or a destination IP, or choose an action")
         src = b.get("log_source") or "disk"
         if src not in FG_LOG_SOURCES:
             raise ValueError("invalid log source")
@@ -11023,15 +11041,20 @@ def do_fg_logs(b):
         dfields = {"either": ("dstip", "tranip"), "normal": ("dstip",), "dnat": ("tranip",)}[dtype]
         if dest:
             searches = [(df, ([("srcip", ip)] if ip else []) + [(df, dest)]) for df in dfields]
-        else:
+        elif ip:
             searches = [("srcip", [("srcip", ip)]), ("dstip", [("dstip", ip)])]
+        else:   # by action only: the newest entries with that action (or all, then blocked / allowed kept below)
+            searches = [("action", [])]
+        extra = [("action", act)] if act else []
+
         def fetch(conds):
             """Up to n rows, read in pages of 1000 (FortiOS may not return more in one request)."""
             audit(sess, "traffic log search %s" % (" ".join("%s %s" % c for c in conds) or "(unfiltered)"))
             out, st, data = None, None, None
             for start in range(0, n, 1000):
                 rows = min(1000, n - start)
-                q = ([("start", str(start))] if start else []) + [("rows", str(rows))] +                     [("filter", "%s==%s" % c) for c in conds]
+                q = ([("start", str(start))] if start else []) + [("rows", str(rows))] + \
+                    [("filter", "%s==%s" % c) for c in conds + extra]
                 if vdom:
                     q.append(("vdom", vdom))
                 st, ok, data = rest_get(sess, "/api/v2/log/%s/traffic/forward?%s" % (src, urllib.parse.urlencode(q)))
@@ -11064,7 +11087,7 @@ def do_fg_logs(b):
                         no_time += 1
                     elif ep < cutoff:
                         continue
-                if all(ip_matches(e.get(f), v) for f, v in conds):
+                if all(ip_matches(e.get(f), v) for f, v in conds) and (not act or str(e.get("action") or "").lower() == act):
                     entries[(e.get("logid"), e.get("sessionid"), e.get("date"), e.get("time"),
                              e.get("srcip"), e.get("dstip"), e.get("dstport"))] = e
         if len(errors) == len(searches):
@@ -11096,14 +11119,17 @@ def do_fg_logs(b):
     top = collections.Counter(str(e.get("policyid", "?")) for e in rows if fg_is_blocked(e)).most_common(5)
     if top:
         summary.append("Blocking policy IDs: " + ", ".join("%s (%d)" % kv for kv in top))
-    summary.append("Searched the newest %d entries per direction (source and destination); older entries are "
+    summary.append(("Searched the newest %d entries%s; older entries are not covered. Forward-traffic log only." % (
+        n, " with action " + act if act else ", then kept the %s ones" % ("blocked" if blocked_only else "allowed")))
+                   if searches[0][0] == "action" else
+                   "Searched the newest %d entries per direction (source and destination); older entries are "
                    "not covered. Forward-traffic log only." % n)
     summary.extend(notes)
     if cutoff:
         summary.append("Time range: %s (within the newest %d entries read per direction)%s." % (
             b.get("within"), n, "; %d entr(ies) had no event time and were not filtered" % no_time if no_time else ""))
     summary.extend(errors)
-    ip = ip or dest
+    ip = ip or dest or "action %s" % (act or ("blocked" if blocked_only else "allowed"))
     return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000),
             "request": "log query %s on %s" % (ip, src),
             "verdict": {"label": "%d BLOCKED of %d TRAFFIC LOG ENTRIES for %s" % (n_blocked, total, ip),
@@ -15410,12 +15436,15 @@ def llm_tools():
                ["ip"])
             vt("policy_by_name", "find a security rule / policy by name (or FortiGate policy ID): position, action, "
                "objects resolved, profiles, hit count.", {"name": S("rule name, part of it, or policy ID")}, ["name"])
-            vt("log_search", "search the firewall logs for an IP (source or destination).",
-               dict({"ip": S("IP address"), "dest_ip": S("destination IP (optional)"),
-                     "blocked_only": {"type": "boolean"}, "count": S("max rows, default 50")},
+            vt("log_search", "search the firewall logs for an IP (source or destination), or by action alone "
+               "(e.g. the newest denied sessions).",
+               dict({"ip": S("IP address (optional when blocked_only or action is given)"), "dest_ip": S("destination IP (optional)"),
+                     "blocked_only": {"type": "boolean"},
+                     "action": S("exact log action, e.g. deny, drop, reset-both (Palo Alto) or deny, accept, close, "
+                                 "timeout, server-rst (FortiGate)"), "count": S("max rows, default 50")},
                     **({"log_type": S("threat, url or traffic", enum=list(PAN_LOG_TYPES)),
                         "period": S("time range (default last-24-hrs; a shorter one only when the user asks for it)",
-                                    enum=list(PAN_LOG_PERIODS))} if v == "paloalto" else {})), ["ip"])
+                                    enum=list(PAN_LOG_PERIODS))} if v == "paloalto" else {})))
             vt("acc", "Application Command Center summary from the logs: top applications, sources, destinations, "
                "threats, blocked traffic and URLs, optionally filtered.",
                {"period": S("time range", enum=list(ACC_PERIODS)),
@@ -15494,7 +15523,8 @@ def llm_run_tool(name, a):
     if name == "policy_by_name" and v in ("paloalto", "fortigate"):
         return do_policy_search({"id": sid, "name": s("name")})
     if name == "log_search" and v in ("paloalto", "fortigate"):
-        b = {"id": sid, "ip": s("ip"), "dest_ip": s("dest_ip"), "count": s("count") or "50", "blocked": bool(a.get("blocked_only"))}
+        b = {"id": sid, "ip": s("ip"), "dest_ip": s("dest_ip"), "count": s("count") or "50", "blocked": bool(a.get("blocked_only")),
+             "action": s("action")}
         if v == "paloalto":
             b.update(log_type=s("log_type") or "traffic", period=s("period") or "last-24-hrs")
             return do_pan_logs(b)
@@ -17815,18 +17845,18 @@ function renderAppsec(){const box=$("#appsec");box.innerHTML="";const d=dev();if
   '</div><div style="margin-top:8px"><button onclick="asmLookup(\'tophosts\')">Top 10 hostnames by violations</button> '+
   '<span class="muted">(Status blank = blocked + alerted)</span></div></div>'}
  if(v==="paloalto"){
-  h+='<div data-it="logs"><div class="grp">Log search (threat / URL / traffic)</div><div class="row3">'+fld("pl_ip","IP or subnet (src or dst)","203.0.113.7 or 10.2.64.0/24")+fld("pl_dst","Destination IP or subnet (optional)","198.51.100.0/24")+sel("pl_dtype","Destination is",["either","normal destination","DNAT (translated) destination"],"either")+
+  h+='<div data-it="logs"><div class="grp">Log search (threat / URL / traffic)</div><div class="row3">'+fld("pl_ip","IP or subnet (src or dst; optional with an action)","203.0.113.7 or 10.2.64.0/24")+fld("pl_dst","Destination IP or subnet (optional)","198.51.100.0/24")+sel("pl_dtype","Destination is",["either","normal destination","DNAT (translated) destination"],"either")+
   sel("pl_type","Log type",["threat","url","traffic"],"threat")+
   sel("pl_period","Time range",["last-15-minutes","last-hour","last-6-hrs","last-12-hrs","last-24-hrs","last-7-days","last-30-days"],"last-24-hrs")+
-  fld("pl_n","Max rows (up to 1500)","1500","1500")+sel("pl_blocked","Show",["all entries","blocked only","allowed only"],"blocked only")+
+  fld("pl_n","Max rows (up to 1500)","1500","1500")+sel("pl_blocked","Action",["all entries","blocked only","allowed only","allow","deny","drop","reset-both","reset-client","reset-server","alert","block-url","block-continue"],"blocked only")+
   '</div><div style="margin-top:8px"><button class="primary" onclick="panLogs()">Search logs</button></div>'+
   '<p class="muted" style="margin:8px 0 0">URL category lookup: Troubleshooting → URL category lookup.</p></div>'}
  if(v==="fortigate"){
-  h+='<div data-it="logs"><div class="grp">Traffic log search (is this IP being blocked?)</div><div class="row3">'+fld("fl_ip","IP or subnet (src or dst)","203.0.113.7 or 10.2.64.0/24")+
+  h+='<div data-it="logs"><div class="grp">Traffic log search (is this IP being blocked?)</div><div class="row3">'+fld("fl_ip","IP or subnet (src or dst; optional with an action)","203.0.113.7 or 10.2.64.0/24")+
   fld("fl_dst","Destination IP or subnet (optional)","198.51.100.0/24")+
   sel("fl_dtype","Destination is",["either","normal destination","DNAT (translated) destination"],"either")+
   sel("fl_src","Log source",["disk","memory","fortianalyzer"],"disk")+fld("fl_n","Max rows per direction (up to 1500)","1500","1500")+wsel("fl_w")+
-  sel("fl_blocked","Show",["all entries","blocked only","allowed only"],"blocked only")+fld("fl_vdom","VDOM (optional)","root")+
+  sel("fl_blocked","Action",["all entries","blocked only","allowed only","accept","deny","close","timeout","server-rst","client-rst","ip-conn","dns"],"blocked only")+fld("fl_vdom","VDOM (optional)","root")+
   '</div><div style="margin-top:8px"><button class="primary" onclick="fgLogs()">Search traffic logs</button></div></div>'}
  if(v==="f5")h+='<div data-it="syncrev"><div class="grp">Config sync · changes made here and whether the peer has them</div><div class="row3">'+
   fld("sy_h","Look back (hours)","24","24")+fld("sy_n","Max rows","200","200")+
@@ -18330,9 +18360,9 @@ function cfPosture(){cfRun("posture","Cloudflare security posture",{days:g("cf_d
 function cfLb(){cfRun("lb","Cloudflare load balancers & health",{})}
 function cfAudit(){cfRun("audit","Cloudflare audit log",{email:g("cf_a_email"),action:g("cf_a_act"),resource:g("cf_a_res"),top:g("cf_a_n")})}
 async function panLogs(){setBusy("log search (can take up to a minute)");
- const r=await api("/api/panlogs",{id:cur,ip:g("pl_ip"),dest_ip:g("pl_dst"),dest_type:{"normal destination":"normal","DNAT (translated) destination":"dnat"}[g("pl_dtype")]||"either",log_type:g("pl_type"),period:g("pl_period"),count:g("pl_n"),blocked:g("pl_blocked")==="blocked only",allowed:g("pl_blocked")==="allowed only"});show(r,"log search")}
+ const r=await api("/api/panlogs",{id:cur,ip:g("pl_ip"),dest_ip:g("pl_dst"),dest_type:{"normal destination":"normal","DNAT (translated) destination":"dnat"}[g("pl_dtype")]||"either",log_type:g("pl_type"),period:g("pl_period"),count:g("pl_n"),blocked:g("pl_blocked")==="blocked only",allowed:g("pl_blocked")==="allowed only",action:/ /.test(g("pl_blocked"))?"":g("pl_blocked")});show(r,"log search")}
 async function fgLogs(){setBusy("traffic log search");
- const r=await api("/api/fglogs",{id:cur,ip:g("fl_ip"),dest_ip:g("fl_dst"),dest_type:{"normal destination":"normal","DNAT (translated) destination":"dnat"}[g("fl_dtype")]||"either",log_source:g("fl_src"),count:g("fl_n"),within:g("fl_w"),vdom:g("fl_vdom"),blocked:g("fl_blocked")==="blocked only",allowed:g("fl_blocked")==="allowed only"});show(r,"traffic log search")}
+ const r=await api("/api/fglogs",{id:cur,ip:g("fl_ip"),dest_ip:g("fl_dst"),dest_type:{"normal destination":"normal","DNAT (translated) destination":"dnat"}[g("fl_dtype")]||"either",log_source:g("fl_src"),count:g("fl_n"),within:g("fl_w"),vdom:g("fl_vdom"),blocked:g("fl_blocked")==="blocked only",allowed:g("fl_blocked")==="allowed only",action:/ /.test(g("fl_blocked"))?"":g("fl_blocked")});show(r,"traffic log search")}
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function cell(v){return v!==null&&typeof v==="object"?JSON.stringify(v):String(v==null?"":v)}
 function findingsOf(){if(last&&last.data&&Array.isArray(last.data.findings))return last.data.findings;
