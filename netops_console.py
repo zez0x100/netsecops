@@ -8303,8 +8303,9 @@ def do_flow_trace(b):
     if within not in FLOW_PAN_PERIOD:
         raise ValueError("invalid time range")
     logs = bool(b.get("logs"))
+    only = set(b.get("vendors") or [])   # e.g. {"fortigate", "paloalto"}: the other device types are not used at all
     with LOCK:
-        sess = [(k, s) for k, s in SESSIONS.items() if s["vendor"] in FLOW_STAGE]
+        sess = [(k, s) for k, s in SESSIONS.items() if s["vendor"] in FLOW_STAGE and (not only or s["vendor"] in only)]
     if not sess:
         raise ValueError("connect at least one device first")
     for _, s in sess:
