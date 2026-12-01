@@ -8228,16 +8228,19 @@ def flow_chain(start, dst, smap, owner, cache):
     return out, False
 
 
-def flow_log_order(src, dst, sids):
+def flow_log_order(src, dst, sids, explain=None):
     """Path order, source -> destination, of the firewalls whose traffic log shows src -> dst. From their routing
     tables only (route lookups and interface addresses; no policy test): a firewall's next hop towards dst (or towards
     src) that is an interface of another of them links the two; a firewall with src on a connected subnet comes
-    first, one with dst on a connected subnet last. -> (ordered sids, complete: every neighbour pair is linked)."""
+    first, one with dst on a connected subnet last. -> (ordered sids, complete: every neighbour pair is linked).
+    explain (a list) receives one entry per firewall in that order: device, its route to src and to dst, and why it
+    is placed there (the link to the firewall before it, or its own routes)."""
     with LOCK:
         smap = collections.OrderedDict((k, SESSIONS[k]) for k in sids if k in SESSIONS)
     if len(smap) < 2:
         return list(smap), True
     cache, devs = {}, list(smap.items())
+    nm = lambda k: str(smap[k].get("name") or smap[k]["host"])
 
     def ips(s_):
         try:
@@ -8247,14 +8250,23 @@ def flow_log_order(src, dst, sids):
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, 2 * len(devs))) as ex:
         list(ex.map(lambda x: flow_route(x[0], x[1], cache), [(s_, ip) for _, s_ in devs for ip in (src, dst)]))
         owner = {ip: k for (k, _), got in zip(devs, ex.map(lambda x: ips(x[1]), devs)) for ip in got}
-    edges, rank = set(), {}
+    edges, rank, why, rts = set(), {}, {}, {}
+
+    def rtxt(r, ip):
+        if not r:
+            return "%s: route lookup failed" % ip
+        return "%s: directly connected (%s)" % (ip, r[0]) if r[1] else "%s: via %s%s" % (
+            ip, r[0], " next hop %s" % r[2] if len(r) > 2 and r[2] else "")
     for k, s_ in devs:
         a, b = flow_route(s_, src, cache), flow_route(s_, dst, cache)
+        rts[k] = (rtxt(a, src), rtxt(b, dst))
         rank[k] = 0 if a and a[1] else 2 if b and b[1] else 1
         if b and len(b) > 2 and b[2] and owner.get(b[2]) not in (None, k):
             edges.add((k, owner[b[2]]))   # k forwards towards dst to that firewall
+            why.setdefault((k, owner[b[2]]), "%s's next hop to %s (%s) is an interface of %s" % (nm(k), dst, b[2], nm(owner[b[2]])))
         if a and len(a) > 2 and a[2] and owner.get(a[2]) not in (None, k):
             edges.add((owner[a[2]], k))   # the return route of k goes back through that firewall: it comes before k
+            why.setdefault((owner[a[2]], k), "%s's next hop back to %s (%s) is an interface of %s" % (nm(k), src, a[2], nm(owner[a[2]])))
     edges = {(x, y) for x, y in edges if (y, x) not in edges}
     pos = {k: i for i, k in enumerate(smap)}
     indeg = {k: sum(1 for _, y in edges if y == k) for k in smap}
@@ -8267,6 +8279,14 @@ def flow_log_order(src, dst, sids):
         for x, y in edges:
             if x == k and y in left:
                 indeg[y] -= 1
+    if explain is not None:
+        own = {0: "the source is on a network directly connected to it", 2: "the destination is on a network directly "
+               "connected to it", 1: "no link to the firewall before it was found: placed by its own routes"}
+        for i, k in enumerate(out):
+            link = why.get((out[i - 1], k)) if i else ""
+            explain.append({"sid": k, "device": nm(k), "to_source": rts[k][0], "to_destination": rts[k][1],
+                            "why": link or ("no firewall has the source directly connected: placed first by its routes"
+                                            if not i and rank[k] == 1 else own[rank[k]]), "linked": bool(link)})
     return out, all((x, y) in edges for x, y in zip(out, out[1:]))
 
 
