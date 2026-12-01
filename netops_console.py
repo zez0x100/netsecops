@@ -8228,6 +8228,48 @@ def flow_chain(start, dst, smap, owner, cache):
     return out, False
 
 
+def flow_log_order(src, dst, sids):
+    """Path order, source -> destination, of the firewalls whose traffic log shows src -> dst. From their routing
+    tables only (route lookups and interface addresses; no policy test): a firewall's next hop towards dst (or towards
+    src) that is an interface of another of them links the two; a firewall with src on a connected subnet comes
+    first, one with dst on a connected subnet last. -> (ordered sids, complete: every neighbour pair is linked)."""
+    with LOCK:
+        smap = collections.OrderedDict((k, SESSIONS[k]) for k in sids if k in SESSIONS)
+    if len(smap) < 2:
+        return list(smap), True
+    cache, devs = {}, list(smap.items())
+
+    def ips(s_):
+        try:
+            return flow_dev_ips(s_)
+        except Exception:   # noqa: BLE001 - a device that does not answer is ordered by its routes alone
+            return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, 2 * len(devs))) as ex:
+        list(ex.map(lambda x: flow_route(x[0], x[1], cache), [(s_, ip) for _, s_ in devs for ip in (src, dst)]))
+        owner = {ip: k for (k, _), got in zip(devs, ex.map(lambda x: ips(x[1]), devs)) for ip in got}
+    edges, rank = set(), {}
+    for k, s_ in devs:
+        a, b = flow_route(s_, src, cache), flow_route(s_, dst, cache)
+        rank[k] = 0 if a and a[1] else 2 if b and b[1] else 1
+        if b and len(b) > 2 and b[2] and owner.get(b[2]) not in (None, k):
+            edges.add((k, owner[b[2]]))   # k forwards towards dst to that firewall
+        if a and len(a) > 2 and a[2] and owner.get(a[2]) not in (None, k):
+            edges.add((owner[a[2]], k))   # the return route of k goes back through that firewall: it comes before k
+    edges = {(x, y) for x, y in edges if (y, x) not in edges}
+    pos = {k: i for i, k in enumerate(smap)}
+    indeg = {k: sum(1 for _, y in edges if y == k) for k in smap}
+    out, left = [], set(smap)
+    while left:
+        ready = [k for k in left if indeg[k] == 0] or list(left)   # a loop in the routes: break it by the rank
+        k = min(ready, key=lambda x: (rank[x], pos[x]))
+        out.append(k)
+        left.discard(k)
+        for x, y in edges:
+            if x == k and y in left:
+                indeg[y] -= 1
+    return out, all((x, y) in edges for x, y in zip(out, out[1:]))
+
+
 def pan_dnat_rules(sess):
     """Enabled destination NAT and bi-directional static NAT rules, in evaluation order -> (rules, addrs, groups)."""
     vsys = sess.get("vsys") or "vsys1"
