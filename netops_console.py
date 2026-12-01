@@ -16141,6 +16141,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, do_adv_get(u.query))
         if u.path == "/api/devices":   # the sessions this console holds, so a reloaded page shows them again
             return self._send(200, devices_public())
+        if u.path == "/api/ha":   # HA state of each F5 / firewall, shown beside its name
+            return self._send(200, do_ha_get())
         if u.path == "/api/version":
             return self._send(200, {"gen": HOT["gen"], "page": HOT["page"], "error": HOT["error"], "time": HOT["time"]})
         if u.path == "/api/audit":
@@ -16355,6 +16357,9 @@ border:1px solid transparent;cursor:pointer}
 .dgrp{border-radius:10px;overflow:hidden;background:var(--panel2);border:1px solid var(--line)}
 .dghead{display:flex;align-items:center;gap:8px;padding:5px 10px 5px 12px;font-size:13.5px;background:var(--dc);color:var(--dt);cursor:pointer;font-weight:700;user-select:none}
 .dghead .dgname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dghead .dgname:has(+.dgha:not([hidden])){flex:0 1 auto}
+.dghead .dgha{flex:0 0 auto;margin-right:auto;font-size:10.5px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;line-height:1.6;padding:0 7px;border-radius:999px;background:#fff;color:#555;white-space:nowrap}
+.dghead .dgha.good{color:#157a3a}.dghead .dgha.stby{color:#1d5fa3}.dghead .dgha.warn{color:#8f5a00}.dghead .dgha.bad{background:#b42318;color:#fff;box-shadow:0 0 0 1.5px #fff}
 .dghead .dgvi{flex:none;width:22px;height:22px;border-radius:6px;background:var(--dt);color:var(--dc);display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:800;letter-spacing:0;line-height:1;margin-left:-4px}
 .dghead .dgvi.logo{background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.08)}.dghead .dgvi svg{width:15px;height:15px;display:block}
 .dghead .dgbad{background:#fff;color:#d93025;font-size:11px;font-weight:800;border-radius:9px;padding:0 6px;line-height:16px}.dghead .dgbad[hidden]{display:none}
@@ -17320,7 +17325,7 @@ function renderDevs(){const el=$("#devs");el.innerHTML="";el.classList.remove("m
   const hd=mk("div","dghead");hd.title=(VSHORT[d.vendor]||d.vendor)+" · "+d.host;hd.tabIndex=0;hd.setAttribute("role","button");hd.setAttribute("aria-expanded",open?"true":"false");
   hd.onclick=()=>devClick(d);hd.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();devClick(d)}};
   hd.appendChild(vendorBadge(d.vendor));
-  hd.appendChild(mk("span","dgname",d.name));const bd=mk("span","dgbad");bd.dataset.dev=d.name;bd.hidden=true;hd.appendChild(bd);
+  hd.appendChild(mk("span","dgname",d.name));if(HA_V.includes(d.vendor)){const ha=mk("span","dgha");ha.dataset.id=d.id;ha.hidden=true;hd.appendChild(ha)}const bd=mk("span","dgbad");bd.dataset.dev=d.name;bd.hidden=true;hd.appendChild(bd);
   const x=mk("button","dgx","✕");x.title="Disconnect "+d.name;x.setAttribute("aria-label","Disconnect "+d.name);x.onclick=e=>disconnect(d.id,e);hd.appendChild(x);
   hd.appendChild(mk("span","dgcar","⌄"));w.appendChild(hd);
   if(open){const body=mk("div","dgbody"),v=d.id===cur&&menu?viewOf(d):null;
@@ -17337,7 +17342,14 @@ function renderDevs(){const el=$("#devs");el.innerHTML="";el.classList.remove("m
    ei.placeholder="none · e.g. Production";ei.maxLength=40;ei.title="Groups the device list into tabs; kept in this device's saved login and profile";
    ei.onfocus=envList;ei.onkeydown=e=>{if(e.key==="Enter")ei.blur()};ei.onchange=()=>devSetEnv(d,ei.value);er.appendChild(ei);body.appendChild(er);
    w.appendChild(body)}
-  el.appendChild(w)});devBadges()}
+  el.appendChild(w)});devBadges();haPaint()}
+// HA state beside each F5 / firewall name (active, standby, standalone ...), read by the console at most once a minute.
+const HA_V=["f5","paloalto","fortigate"];let haLast={},haBusy=false,haAt=0;
+async function haPoll(){if(haBusy)return;haBusy=true;haAt=Date.now();try{const r=await api("/api/ha");if(r&&typeof r==="object"&&!r.error)haLast=r}catch(e){}haBusy=false;haPaint(true)}
+function haPaint(fresh){let miss=false;document.querySelectorAll("#devs .dgha").forEach(s=>{const h=haLast[s.dataset.id];if(!h){miss=true;return}
+ s.hidden=!h.state;s.textContent=h.state;s.className="dgha "+(h.cls||"");s.title=h.title||""});
+ if(miss&&!fresh&&!haBusy&&Date.now()-haAt>5000)haPoll()}
+setInterval(haPoll,60000);
 // Out-of-service count of each device on its bar (from the device monitor).
 function devBadges(){const st=(monLast&&monLast.status)||[];document.querySelectorAll("#devs .dgbad").forEach(b=>{const s=st.find(x=>x.device===b.dataset.dev),n=s&&s.offline||0;
  b.hidden=!n;b.textContent=n;b.title=n?n+" down · open Health & alarms":""})}
@@ -19564,6 +19576,76 @@ def dash_ha_fg(sess):
 
 
 DASH_HA = {"f5": dash_ha_f5, "paloalto": dash_ha_pan, "fortigate": dash_ha_fg}
+
+# HA state of each F5 / firewall beside its name in the device list (GET /api/ha). Read at most once a minute per
+# device; the result is kept on the session so a live update does not drop it.
+HA_EVERY = 60
+HA_GOOD = ("active", "active-primary", "active-secondary", "primary")
+HA_STBY = ("standby", "passive", "secondary")
+
+
+def ha_brief_fg(sess):
+    """This FortiGate's own role: active / standby (active-passive), primary / secondary (active-active), standalone."""
+    st_, ok, d = rest_get(sess, "/api/v2/cmdb/system/ha")
+    cfg = d.get("results") if ok and isinstance(d, dict) else None
+    cfg = cfg[0] if isinstance(cfg, list) and cfg else cfg
+    if not isinstance(cfg, dict):
+        raise ValueError("system ha: HTTP %s" % st_)
+    mode = str(cfg.get("mode") or "")
+    if mode in ("", "standalone"):
+        return "standalone", "HA is not configured"
+    st_, ok, s = rest_get(sess, "/api/v2/monitor/system/status")
+    me = str((s.get("serial") or (s.get("results") or {}).get("serial") or "") if ok and isinstance(s, dict) else "")
+    st_, ok, d = rest_get(sess, "/api/v2/monitor/system/ha-peer")
+    peers = [p for p in as_list(d.get("results") if ok and isinstance(d, dict) else None) if isinstance(p, dict)]
+    lines = ["%s (%s)%s" % (p.get("hostname") or "?", p.get("serial_no") or "?",
+                            " PRIMARY" if any(p.get(f) in (True, 1) for f in ("primary", "is_primary", "is_manage_master",
+                                                                             "is_root_primary")) else "") for p in peers]
+    mine = next((p for p in peers if me and str(p.get("serial_no") or "") == me), None)
+    name = {"a-p": "active-passive", "a-a": "active-active"}.get(mode, mode)
+    if mine is None:
+        return "HA " + name, "; ".join(lines) or "cluster members not readable"
+    pri = any(mine.get(f) in (True, 1) for f in ("primary", "is_primary", "is_manage_master", "is_root_primary"))
+    state = ("primary" if pri else "secondary") if mode == "a-a" else ("active" if pri else "standby")
+    if len(peers) < 2:
+        lines.append("no peer seen")
+    return state, "HA %s, %d member(s): %s" % (name, len(peers), "; ".join(lines))
+
+
+def ha_brief(sess):
+    """-> {"state", "cls", "title"}: cls good (active / primary), stby, na (standalone), bad (anything else)."""
+    v = sess.get("vendor")
+    try:
+        if v == "fortigate":
+            state, title = ha_brief_fg(sess)
+            peer_bad = "no peer seen" in title
+        else:
+            h = DASH_HA[v](sess)
+            if h.get("mode") == "standalone":
+                state, title, peer_bad = "standalone", "; ".join(h.get("lines") or []) or "standalone", False
+            else:
+                state = str(h.get("state") or "").lower() or "?"
+                title = "%s%s: %s" % (h.get("mode") or "HA", ", sync " + h["sync"] if h.get("sync") else "",
+                                      "; ".join(h.get("lines") or []))
+                peer_bad = h.get("cls") == "bad"
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as e:
+        return {"state": "", "cls": "", "title": "HA state not readable: %s" % e}
+    cls = "na" if state == "standalone" else "good" if state in HA_GOOD else "stby" if state in HA_STBY else "bad"
+    if peer_bad and cls in ("good", "stby"):
+        cls, title = "warn", title + " (check the peer)"
+    return {"state": state, "cls": cls, "title": title}
+
+
+def do_ha_get():
+    with LOCK:
+        items = [(sid, s) for sid, s in SESSIONS.items() if s.get("vendor") in DASH_HA]
+    now = time.time()
+    todo = [(sid, s) for sid, s in items if now - (s.get("_ha") or {}).get("at", 0) >= HA_EVERY]
+    if todo:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
+            for (sid, s), r in zip(todo, ex.map(lambda x: ha_brief(x[1]), todo)):
+                s["_ha"] = dict(r, at=time.time())
+    return {sid: {k: (s.get("_ha") or {}).get(k, "") for k in ("state", "cls", "title")} for sid, s in items}
 
 
 # SolarWinds on the dashboard: one network-wide panel per Orion server, plus each firewall / F5 card gets the health
