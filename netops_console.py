@@ -4709,23 +4709,38 @@ def f5_addr_port(x):
     return (m.group(1), m.group(2)) if m else (x, "")
 
 
+F5_FAILOVER = ("ACTIVE", "STANDBY", "OFFLINE", "FORCED OFFLINE", "FORCED-OFFLINE", "INITIALIZING", "IN TRANSITION")
+
+
 def f5_ha_state(sess):
-    """'ACTIVE', 'STANDBY', ... from cm failover-status, or '' when it cannot be read."""
+    """'ACTIVE', 'STANDBY', ... of this unit, or '' when it cannot be read. From cm failover-status (only a real
+    failover state counts: some versions also carry a status 'OK' in a nested entry), else this unit's failoverState
+    in cm device."""
     try:
         ok, d = f5_get(sess, "/mgmt/tm/cm/failover-status")
     except (urllib.error.URLError, OSError, ValueError):
-        return ""
-    stack = [d] if ok else []
-    while stack:
-        x = stack.pop()
+        ok, d = False, None
+    queue, seen = collections.deque([d] if ok else []), []
+    while queue:   # breadth first: the unit's own status sits above the per-traffic-group details
+        x = queue.popleft()
         if isinstance(x, dict):
             st = x.get("status")
             if isinstance(st, dict) and st.get("description"):
-                return str(st["description"]).upper()
-            stack += list(x.values())
+                v = str(st["description"]).upper().strip()
+                if v in F5_FAILOVER:
+                    return v
+                seen.append(v)
+            queue.extend(x.values())
         elif isinstance(x, list):
-            stack += x
-    return ""
+            queue.extend(x)
+    try:
+        okd, dev = f5_get(sess, "/mgmt/tm/cm/device")
+    except (urllib.error.URLError, OSError, ValueError):
+        okd, dev = False, None
+    for x in (dev.get("items", []) if okd and isinstance(dev, dict) else []):
+        if isinstance(x, dict) and str(x.get("selfDevice")).lower() == "true" and x.get("failoverState"):
+            return str(x["failoverState"]).upper()
+    return seen[0] if seen else ""
 
 
 def f5_connections(sess, client="", vip="", diag=None):
