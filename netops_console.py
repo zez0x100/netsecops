@@ -10976,6 +10976,12 @@ def log_action_arg(b):
     return act
 
 
+# PAN-OS traffic log session end reasons (how a session ended; the 'action' field is what the firewall did).
+PAN_END_REASONS = ("tcp-fin", "tcp-rst-from-client", "tcp-rst-from-server", "aged-out", "policy-deny", "threat",
+                   "tcp-reuse", "resources-unavailable", "decoder", "decrypt-error", "decrypt-cert-validation",
+                   "decrypt-unsupport-param", "unknown", "n/a")
+
+
 def do_pan_logs(b):
     sess = SESSIONS.get(b.get("id"))
     if not sess or sess["vendor"] != "paloalto":
@@ -10985,12 +10991,17 @@ def do_pan_logs(b):
         ip = parse_ip_or_net(b.get("ip"), "IP address / subnet") if str(b.get("ip") or "").strip() else ""
         dest = parse_ip_or_net(b.get("dest_ip"), "Destination IP / subnet") if str(b.get("dest_ip") or "").strip() else ""
         act = log_action_arg(b)
-        if not ip and not dest and not (act or b.get("blocked") is True or b.get("allowed") is True):
-            raise ValueError("enter an IP address or a destination IP, or choose an action")
+        end = str(b.get("end_reason") or "").strip().lower()
+        if end and end not in PAN_END_REASONS:
+            raise ValueError("invalid session end reason (one of: %s)" % ", ".join(PAN_END_REASONS))
+        if not ip and not dest and not (act or end or b.get("blocked") is True or b.get("allowed") is True):
+            raise ValueError("enter an IP address or a destination IP, or choose an action or a session end reason")
         lt = b.get("log_type") or "threat"
         period = b.get("period") or "last-24-hrs"
         if lt not in PAN_LOG_TYPES or period not in PAN_LOG_PERIODS:
             raise ValueError("invalid log type or time range")
+        if end and lt != "traffic":
+            raise ValueError("the session end reason is in the traffic log: choose log type traffic")
         n = num(b.get("count"), 1, 1500, 100, "max rows")
         dport = num(b.get("dest_port"), 1, 65535, 0, "destination port") if str(b.get("dest_port") or "").strip() else 0
         # addr.dst is the destination the client addressed; natdst is the translated (DNAT) destination.
@@ -11015,6 +11026,8 @@ def do_pan_logs(b):
         query = " and ".join(x for x in (addr_q, "(receive_time in %s)" % period) if x)
         if act:
             query += " and (action eq %s)" % act
+        if end:   # how the session ended (tcp-rst-from-server ...), not what the firewall did
+            query += " and (session_end_reason eq %s)" % end
         if dport:   # the firewall filters on the port: less to search, and no other port fills the rows
             query += " and (port.dst eq %d)" % dport
         if b.get("blocked") is True:
@@ -11081,7 +11094,8 @@ def do_pan_logs(b):
     return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000), "request": "log query " + query,
             "verdict": {"label": "%d %s LOG ENTRIES for %s" % (
                             len(entries), lt.upper(), "%s -> %s" % (ip, dest) if ip and dest else ip or dest or
-                            "action %s" % (act or ("blocked" if b.get("blocked") is True else "allowed"))),
+                            ("session end %s" % end if end and not act else
+                             "action %s" % (act or ("blocked" if b.get("blocked") is True else "allowed")))),
                         "kind": "bad" if any(re.match(r"(?i)(deny|denied|drop|dropped|block|blocked|block-.*|reset.*|"
                                                       r"blackhole|sinkhole)$", str(e.get("action") or ""))
                                              for e in entries_src)
@@ -15555,7 +15569,10 @@ def llm_tools():
                      "blocked_only": {"type": "boolean"},
                      "action": S("exact log action, e.g. deny, drop, reset-both (Palo Alto) or deny, accept, close, "
                                  "timeout, server-rst (FortiGate)"), "count": S("max rows, default 50")},
-                    **({"log_type": S("threat, url or traffic", enum=list(PAN_LOG_TYPES)),
+                    **({"end_reason": S("traffic log session end reason, e.g. tcp-rst-from-server (the server reset an "
+                                        "allowed session), tcp-rst-from-client, tcp-fin, aged-out; not the same as the "
+                                        "action reset-server (the firewall blocked it)", enum=list(PAN_END_REASONS)),
+                        "log_type": S("threat, url or traffic", enum=list(PAN_LOG_TYPES)),
                         "period": S("time range (default last-24-hrs; a shorter one only when the user asks for it)",
                                     enum=list(PAN_LOG_PERIODS))} if v == "paloalto" else {})))
             vt("acc", "Application Command Center summary from the logs: top applications, sources, destinations, "
@@ -15639,7 +15656,7 @@ def llm_run_tool(name, a):
         b = {"id": sid, "ip": s("ip"), "dest_ip": s("dest_ip"), "count": s("count") or "50", "blocked": bool(a.get("blocked_only")),
              "action": s("action")}
         if v == "paloalto":
-            b.update(log_type=s("log_type") or "traffic", period=s("period") or "last-24-hrs")
+            b.update(log_type=s("log_type") or "traffic", period=s("period") or "last-24-hrs", end_reason=s("end_reason"))
             return do_pan_logs(b)
         return fg_auto_logs(do_fg_logs, b)
     if name == "acc" and v in ("paloalto", "fortigate"):
@@ -17979,7 +17996,10 @@ function renderAppsec(){const box=$("#appsec");box.innerHTML="";const d=dev();if
   sel("pl_type","Log type",["threat","url","traffic"],"threat")+
   sel("pl_period","Time range",["last-15-minutes","last-hour","last-6-hrs","last-12-hrs","last-24-hrs","last-7-days","last-30-days"],"last-24-hrs")+
   fld("pl_n","Max rows (up to 1500)","1500","1500")+sel("pl_blocked","Action",["all entries","blocked only","allowed only","allow","deny","drop","reset-both","reset-client","reset-server","alert","block-url","block-continue"],"blocked only")+
+  sel("pl_end","Session end reason (traffic)",["any","tcp-fin","tcp-rst-from-client","tcp-rst-from-server","aged-out","policy-deny","threat","tcp-reuse","resources-unavailable","decrypt-error","unknown"],"any")+
   '</div><div style="margin-top:8px"><button class="primary" onclick="panLogs()">Search logs</button></div>'+
+  '<p class="muted" style="margin:8px 0 0">Action is what the firewall did: reset-server / reset-client / reset-both = blocked by the firewall, which sent a TCP reset. '+
+  'A server or client that reset an allowed session is a Session end reason: tcp-rst-from-server / tcp-rst-from-client (with Action: all entries).</p>'+
   '<p class="muted" style="margin:8px 0 0">URL category lookup: Troubleshooting → URL category lookup.</p></div>'}
  if(v==="fortigate"){
   h+='<div data-it="logs"><div class="grp">Traffic log search (is this IP being blocked?)</div><div class="row3">'+fld("fl_ip","IP or subnet (src or dst; optional with an action)","203.0.113.7 or 10.2.64.0/24")+
@@ -18490,7 +18510,8 @@ function cfPosture(){cfRun("posture","Cloudflare security posture",{days:g("cf_d
 function cfLb(){cfRun("lb","Cloudflare load balancers & health",{})}
 function cfAudit(){cfRun("audit","Cloudflare audit log",{email:g("cf_a_email"),action:g("cf_a_act"),resource:g("cf_a_res"),top:g("cf_a_n")})}
 async function panLogs(){setBusy("log search (can take up to a minute)");
- const r=await api("/api/panlogs",{id:cur,ip:g("pl_ip"),dest_ip:g("pl_dst"),dest_type:{"normal destination":"normal","DNAT (translated) destination":"dnat"}[g("pl_dtype")]||"either",log_type:g("pl_type"),period:g("pl_period"),count:g("pl_n"),blocked:g("pl_blocked")==="blocked only",allowed:g("pl_blocked")==="allowed only",action:/ /.test(g("pl_blocked"))?"":g("pl_blocked")});show(r,"log search")}
+ const pe=g("pl_end")==="any"?"":g("pl_end");   // a session end reason: the default "blocked only" does not apply
+ const r=await api("/api/panlogs",{id:cur,ip:g("pl_ip"),dest_ip:g("pl_dst"),dest_type:{"normal destination":"normal","DNAT (translated) destination":"dnat"}[g("pl_dtype")]||"either",log_type:g("pl_type"),period:g("pl_period"),count:g("pl_n"),blocked:!pe&&g("pl_blocked")==="blocked only",allowed:g("pl_blocked")==="allowed only",action:/ /.test(g("pl_blocked"))?"":g("pl_blocked"),end_reason:pe});show(r,"log search")}
 async function fgLogs(){setBusy("traffic log search");
  const r=await api("/api/fglogs",{id:cur,ip:g("fl_ip"),dest_ip:g("fl_dst"),dest_type:{"normal destination":"normal","DNAT (translated) destination":"dnat"}[g("fl_dtype")]||"either",log_source:g("fl_src"),count:g("fl_n"),within:g("fl_w"),vdom:g("fl_vdom"),blocked:g("fl_blocked")==="blocked only",allowed:g("fl_blocked")==="allowed only",action:/ /.test(g("fl_blocked"))?"":g("fl_blocked")});show(r,"traffic log search")}
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
