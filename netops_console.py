@@ -15760,11 +15760,11 @@ def policy_check_logs(k, s, src, dst, within, port=""):
             code = act
         # the port the session reached the checked destination on: the translated (DNAT) port when the destination
         # is the NAT address of the session, else the port the client addressed
-        p = str(e.get("to_port") or e.get("destination_port") or "")
+        p = p_addr = str(e.get("to_port") or e.get("destination_port") or "")
         if not ip_matches(e.get("destination_ip"), want) and e.get("dnat_ip") and ip_matches(e.get("dnat_ip"), want):
             p = str(e.get("dnat_port") or p)
         out.append({"time": str(e.get("time") or e.get("date_time") or ""),
-                    "port": p,
+                    "port": p, "port_addressed": p_addr,
                     "action": str(e.get("action") or e.get("result") or ""),
                     "rule": str(e.get("rule") or e.get("policy") or ""), "blocked": blk, "end": end,
                     "fw_action": fw_act, "end_code": code})
@@ -15802,6 +15802,10 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
             ends = lambda es: ", ".join("%d %s" % (n, t) for t, n in collections.Counter(e["end"] for e in es).most_common(3))
             tally = lambda es, k: ", ".join(("%s (%d)" % (t, n)) for t, n in collections.Counter(
                 e.get(k) or "n/a" for e in es).most_common(3))
+            # the newest sessions one by one: time, the port, what the firewall did, how the session ended
+            recent = lambda es: [{"time": e["time"], "port": e["port"],
+                                  "via_port": e.get("port_addressed") if e.get("port_addressed") not in ("", e["port"]) else "",
+                                  "action": e.get("fw_action", ""), "code": e.get("end_code", "")} for e in es[:10]]
             n0 = ent[0]
             f.update(allowed=len(ok_), blocked=len(bad), newest=n0["time"], newest_blocked=n0["blocked"],
                      newest_rule=n0["rule"], allowed_rules=rules(ok_), blocked_rules=rules(bad),
@@ -15809,7 +15813,8 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
                      allowed_action=tally(ok_, "fw_action"), allowed_end_code=tally(ok_, "end_code"),
                      allowed_newest_code=ok_[0].get("end_code", "") if ok_ else "",
                      blocked_action=tally(bad, "fw_action"), blocked_end_code=tally(bad, "end_code"),
-                     allowed_last=ok_[0]["time"] if ok_ else "", blocked_last=bad[0]["time"] if bad else "")
+                     allowed_last=ok_[0]["time"] if ok_ else "", blocked_last=bad[0]["time"] if bad else "",
+                     allowed_recent=recent(ok_), blocked_recent=recent(bad))
         out.append(f)
     return {"port": port, "port_from_logs": port_from_logs, "within": within, "firewalls": out}
 
