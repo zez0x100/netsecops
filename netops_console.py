@@ -15797,6 +15797,7 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
                      newest_rule=n0["rule"], allowed_rules=rules(ok_), blocked_rules=rules(bad),
                      allowed_ended=ends(ok_), blocked_why=ends(bad),
                      allowed_action=tally(ok_, "fw_action"), allowed_end_code=tally(ok_, "end_code"),
+                     allowed_newest_code=ok_[0].get("end_code", "") if ok_ else "",
                      blocked_action=tally(bad, "fw_action"), blocked_end_code=tally(bad, "end_code"),
                      allowed_last=ok_[0]["time"] if ok_ else "", blocked_last=bad[0]["time"] if bad else "")
         out.append(f)
