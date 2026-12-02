@@ -15748,10 +15748,17 @@ def policy_check_logs(k, s, src, dst, within, port=""):
     out = []
     for e in (r.get("data") or {}).get("entries") or []:
         end, blk = flow_end_of(s["vendor"], e)
+        act = str(e.get("action") or "").lower()
+        if s["vendor"] == "paloalto":   # what the firewall did / how the session ended, in the firewall's own words
+            fw_act, code = act, str(e.get("session_end_reason") or "").lower()
+        else:   # FortiGate: 'action' is how the session ended (close, server-rst, timeout ...) or deny
+            fw_act = "deny" if act == "deny" else "accept, blocked by a security profile" if blk else "accept"
+            code = act
         out.append({"time": str(e.get("time") or e.get("date_time") or ""),
                     "port": str(e.get("to_port") or e.get("destination_port") or ""),
                     "action": str(e.get("action") or e.get("result") or ""),
-                    "rule": str(e.get("rule") or e.get("policy") or ""), "blocked": blk, "end": end})
+                    "rule": str(e.get("rule") or e.get("policy") or ""), "blocked": blk, "end": end,
+                    "fw_action": fw_act, "end_code": code})
     return {"ok": True, "entries": out, "ms": ms}
 
 
@@ -15783,10 +15790,14 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
             ok_, bad = [e for e in ent if not e["blocked"]], [e for e in ent if e["blocked"]]
             rules = lambda es: [r for r, _ in collections.Counter(e["rule"] for e in es if e["rule"]).most_common(3)]
             ends = lambda es: ", ".join("%d %s" % (n, t) for t, n in collections.Counter(e["end"] for e in es).most_common(3))
+            tally = lambda es, k: ", ".join(("%s (%d)" % (t, n)) for t, n in collections.Counter(
+                e.get(k) or "n/a" for e in es).most_common(3))
             n0 = ent[0]
             f.update(allowed=len(ok_), blocked=len(bad), newest=n0["time"], newest_blocked=n0["blocked"],
                      newest_rule=n0["rule"], allowed_rules=rules(ok_), blocked_rules=rules(bad),
                      allowed_ended=ends(ok_), blocked_why=ends(bad),
+                     allowed_action=tally(ok_, "fw_action"), allowed_end_code=tally(ok_, "end_code"),
+                     blocked_action=tally(bad, "fw_action"), blocked_end_code=tally(bad, "end_code"),
                      allowed_last=ok_[0]["time"] if ok_ else "", blocked_last=bad[0]["time"] if bad else "")
         out.append(f)
     return {"port": port, "port_from_logs": port_from_logs, "within": within, "firewalls": out}
@@ -22128,6 +22139,9 @@ def main():
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--no-live-update", action="store_true", help="do not pick up edits to this file while running")
     a = ap.parse_args()
+    # listen queue: Python's default (5) resets connections when many requests arrive at once (the gateway connects
+    # every team device to a new console in parallel: "[Errno 104] Connection reset by peer")
+    ThreadingHTTPServer.request_queue_size = 128
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     HOT["page"] = hot_page_id(PAGE)
     if not a.no_live_update:
