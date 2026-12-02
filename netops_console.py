@@ -8228,7 +8228,28 @@ def flow_chain(start, dst, smap, owner, cache):
     return out, False
 
 
-def flow_log_order(src, dst, sids, explain=None):
+def flow_order_prefetch(src, dst):
+    """Route lookups (to src and to dst) and interface addresses of every connected firewall, read in parallel: the
+    portal runs this while the logs are searched, then flow_log_order(..., pre=this) needs no device call."""
+    with LOCK:
+        devs = [(k, s_) for k, s_ in SESSIONS.items() if s_["vendor"] in ("paloalto", "fortigate")]
+    cache, ips = {}, {}
+
+    def one(x):
+        k, s_ = x
+        for ip in (src, dst):
+            flow_route(s_, ip, cache)
+        try:
+            ips[k] = flow_dev_ips(s_)
+        except Exception:   # noqa: BLE001 - ordered by its routes alone
+            ips[k] = []
+    if devs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(devs))) as ex:
+            list(ex.map(one, devs))
+    return {"src": src, "dst": dst, "cache": cache, "ips": ips}
+
+
+def flow_log_order(src, dst, sids, explain=None, pre=None):
     """Path order, source -> destination, of the firewalls whose traffic log shows src -> dst. From their routing
     tables only (route lookups and interface addresses; no policy test): a firewall's next hop towards dst (or towards
     src) that is an interface of another of them links the two; a firewall with src on a connected subnet comes
@@ -8239,8 +8260,10 @@ def flow_log_order(src, dst, sids, explain=None):
         smap = collections.OrderedDict((k, SESSIONS[k]) for k in sids if k in SESSIONS)
     if len(smap) < 2:
         return list(smap), True
-    cache, devs = {}, list(smap.items())
+    devs = list(smap.items())
     nm = lambda k: str(smap[k].get("name") or smap[k]["host"])
+    pre = pre if pre and pre.get("src") == src and pre.get("dst") == dst else {}
+    cache, have = pre.get("cache") or {}, pre.get("ips") or {}
 
     def ips(s_):
         try:
@@ -8249,7 +8272,8 @@ def flow_log_order(src, dst, sids, explain=None):
             return []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, 2 * len(devs))) as ex:
         list(ex.map(lambda x: flow_route(x[0], x[1], cache), [(s_, ip) for _, s_ in devs for ip in (src, dst)]))
-        owner = {ip: k for (k, _), got in zip(devs, ex.map(lambda x: ips(x[1]), devs)) for ip in got}
+        owner = {ip: k for (k, _), got in zip(devs, ex.map(lambda x: have[x[0]] if x[0] in have else ips(x[1]), devs))
+                 for ip in got}
     edges, rank, why, rts = set(), {}, {}, {}
 
     def rtxt(r, ip):
@@ -10968,6 +10992,7 @@ def do_pan_logs(b):
         if lt not in PAN_LOG_TYPES or period not in PAN_LOG_PERIODS:
             raise ValueError("invalid log type or time range")
         n = num(b.get("count"), 1, 1500, 100, "max rows")
+        dport = num(b.get("dest_port"), 1, 65535, 0, "destination port") if str(b.get("dest_port") or "").strip() else 0
         # addr.dst is the destination the client addressed; natdst is the translated (DNAT) destination.
         dtype = b.get("dest_type") or "either"
         if dtype not in ("either", "normal", "dnat"):
@@ -10990,6 +11015,8 @@ def do_pan_logs(b):
         query = " and ".join(x for x in (addr_q, "(receive_time in %s)" % period) if x)
         if act:
             query += " and (action eq %s)" % act
+        if dport:   # the firewall filters on the port: less to search, and no other port fills the rows
+            query += " and (port.dst eq %d)" % dport
         if b.get("blocked") is True:
             query += " and (action neq allow) and (action neq alert)"
         elif b.get("allowed") is True:
@@ -10999,8 +11026,9 @@ def do_pan_logs(b):
         job = (root.findtext(".//job") or "").strip() if root is not None else ""
         if not job:
             raise ValueError("log query was rejected (does the API admin role have log access?)")
-        deadline = time.time() + 60
+        deadline, waits = time.time() + 60, [0.25, 0.5]   # a small query is often done within a second
         while True:
+            time.sleep(waits.pop(0) if waits else 1)
             r = pan_xml(sess, {"type": "log", "action": "get", "job-id": job})
             if r is None:
                 raise ValueError("could not fetch log job %s" % job)
@@ -11008,7 +11036,6 @@ def do_pan_logs(b):
                 break
             if time.time() > deadline:
                 raise ValueError("log query did not finish within 60 s (job %s)" % job)
-            time.sleep(1)
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     except (urllib.error.URLError, OSError) as e:
@@ -11071,8 +11098,9 @@ def fg_auto_logs(fn, b):
     """Run a FortiGate log reader (do_fg_logs / do_acc) on memory, then FortiAnalyzer: never on disk.
     The first source that has entries wins; otherwise the first one that answered."""
     first, errs = None, []
-    for src in FG_AUTO_LOG_SOURCES:
-        r = fn(dict(b, log_source=src))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(FG_AUTO_LOG_SOURCES)) as ex:   # both at once
+        got = list(ex.map(lambda src: fn(dict(b, log_source=src)), FG_AUTO_LOG_SOURCES))
+    for src, r in zip(FG_AUTO_LOG_SOURCES, got):   # memory first when it has the entries
         if r.get("ok"):
             d = r.get("data") or {}
             if d.get("entries") or d.get("lines") or d.get("timeline"):
@@ -11124,6 +11152,8 @@ def do_fg_logs(b):
         else:   # by action only: the newest entries with that action (or all, then blocked / allowed kept below)
             searches = [("action", [])]
         extra = [("action", act)] if act else []
+        if str(b.get("dest_port") or "").strip():
+            extra.append(("dstport", num(b.get("dest_port"), 1, 65535, 0, "destination port")))
 
         def fetch(conds):
             """Up to n rows, read in pages of 1000 (FortiOS may not return more in one request)."""
@@ -11147,9 +11177,14 @@ def do_fg_logs(b):
                     break
             return st, data, out
 
-        for field, conds in searches:
+        if len(searches) > 1:   # destination and NAT destination at the same time
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(searches)) as ex:
+                first_try = list(ex.map(lambda x: fetch(x[1]), searches))
+        else:
+            first_try = [None]
+        for (field, conds), got in zip(searches, first_try):
             is_net = any(isinstance(v, (ipaddress.IPv4Network, ipaddress.IPv6Network)) for _, v in conds)
-            st, data, res = fetch(conds)
+            st, data, res = got or fetch(conds)
             if is_net and not res:
                 # The device may not accept a subnet in its log filter: read recent entries and match locally.
                 st, data, res = fetch([])
@@ -15678,16 +15713,21 @@ def llm_fanout(name, a, mine):
             "error": "" if good else "failed on every %s" % vn, "_runs": runs, "_fanout": True}
 
 
-def policy_check_logs(k, s, src, dst, within):
-    """Traffic log of one firewall for src -> dst -> {ok, error, entries: [{time, port, action, rule, blocked, end}]}."""
+def policy_check_logs(k, s, src, dst, within, port=""):
+    """Traffic log of one firewall for src -> dst (on that port when given) -> {ok, error, ms, entries: [{time, port,
+    action, rule, blocked, end}]}."""
     q = {"id": k, "ip": src, "dest_ip": dst, "count": "100"}
+    if port:
+        q["dest_port"] = str(port)
+    t0 = time.time()
     try:
         r = (do_pan_logs(dict(q, log_type="traffic", period=FLOW_PAN_PERIOD.get(within, "last-24-hrs")))
              if s["vendor"] == "paloalto" else fg_auto_logs(do_fg_logs, dict(q, within=within)))
     except (urllib.error.URLError, OSError, ValueError) as e:
         r = {"ok": False, "error": str(getattr(e, "reason", e))}
+    ms = int((time.time() - t0) * 1000)
     if not r.get("ok"):
-        return {"ok": False, "error": str(r.get("error") or "log not readable")[:200], "entries": []}
+        return {"ok": False, "error": str(r.get("error") or "log not readable")[:200], "entries": [], "ms": ms}
     out = []
     for e in (r.get("data") or {}).get("entries") or []:
         end, blk = flow_end_of(s["vendor"], e)
@@ -15695,7 +15735,7 @@ def policy_check_logs(k, s, src, dst, within):
                     "port": str(e.get("to_port") or e.get("destination_port") or ""),
                     "action": str(e.get("action") or e.get("result") or ""),
                     "rule": str(e.get("rule") or e.get("policy") or ""), "blocked": blk, "end": end})
-    return {"ok": True, "entries": out}
+    return {"ok": True, "entries": out, "ms": ms}
 
 
 def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
@@ -15711,7 +15751,7 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
     if not fws:
         raise ValueError("no connected firewall%s: connect the Palo Alto / FortiGate first" % (" matches '%s'" % want if want else ""))
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(fws))) as ex:
-        logs = list(ex.map(lambda x: policy_check_logs(x[0], x[1], src, dst, within), fws))
+        logs = list(ex.map(lambda x: policy_check_logs(x[0], x[1], src, dst, within, port), fws))
     port_from_logs = ""
     if not port:
         ports = collections.Counter(e["port"] for L in logs for e in L["entries"] if e["port"] not in ("", "0"))
@@ -15721,7 +15761,7 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
     for (k, s), L in zip(fws, logs):
         ent = [e for e in L["entries"] if not port or e["port"] in ("", port)]
         f = {"sid": k, "device": str(s.get("name") or s["host"]), "vendor": s["vendor"], "ok": L["ok"],
-             "error": L.get("error", ""), "sessions": len(ent)}
+             "error": L.get("error", ""), "sessions": len(ent), "ms": L.get("ms", 0)}
         if ent:
             ok_, bad = [e for e in ent if not e["blocked"]], [e for e in ent if e["blocked"]]
             rules = lambda es: [r for r, _ in collections.Counter(e["rule"] for e in es if e["rule"]).most_common(3)]
