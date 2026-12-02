@@ -15746,6 +15746,10 @@ def policy_check_logs(k, s, src, dst, within, port=""):
     if not r.get("ok"):
         return {"ok": False, "error": str(r.get("error") or "log not readable")[:200], "entries": [], "ms": ms}
     out = []
+    try:
+        want = ipaddress.ip_address(str(dst).strip())
+    except ValueError:
+        want = None
     for e in (r.get("data") or {}).get("entries") or []:
         end, blk = flow_end_of(s["vendor"], e)
         act = str(e.get("action") or "").lower()
@@ -15754,8 +15758,13 @@ def policy_check_logs(k, s, src, dst, within, port=""):
         else:   # FortiGate: 'action' is how the session ended (close, server-rst, timeout ...) or deny
             fw_act = "deny" if act == "deny" else "accept, blocked by a security profile" if blk else "accept"
             code = act
+        # the port the session reached the checked destination on: the translated (DNAT) port when the destination
+        # is the NAT address of the session, else the port the client addressed
+        p = str(e.get("to_port") or e.get("destination_port") or "")
+        if not ip_matches(e.get("destination_ip"), want) and e.get("dnat_ip") and ip_matches(e.get("dnat_ip"), want):
+            p = str(e.get("dnat_port") or p)
         out.append({"time": str(e.get("time") or e.get("date_time") or ""),
-                    "port": str(e.get("to_port") or e.get("destination_port") or ""),
+                    "port": p,
                     "action": str(e.get("action") or e.get("result") or ""),
                     "rule": str(e.get("rule") or e.get("policy") or ""), "blocked": blk, "end": end,
                     "fw_action": fw_act, "end_code": code})
@@ -15783,7 +15792,8 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
             port = port_from_logs = ports.most_common(1)[0][0]
     out = []
     for (k, s), L in zip(fws, logs):
-        ent = [e for e in L["entries"] if not port or e["port"] in ("", port)]
+        # only the port that was looked up: a session on any other port (or with no port in its log) is not counted
+        ent = [e for e in L["entries"] if not port or e["port"] == str(port)]
         f = {"sid": k, "device": str(s.get("name") or s["host"]), "vendor": s["vendor"], "ok": L["ok"],
              "error": L.get("error", ""), "sessions": len(ent), "ms": L.get("ms", 0)}
         if ent:
