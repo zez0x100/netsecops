@@ -7329,7 +7329,7 @@ def do_ipcheck(b):
                 if v == "paloalto":
                     return do_pan_logs({"id": b.get("id"), "ip": str(ip), "log_type": "traffic",
                                         "period": b.get("period") or "last-24-hrs", "count": b.get("count")})
-                return do_fg_logs({"id": b.get("id"), "ip": str(ip), "log_source": b.get("log_source") or "disk",
+                return do_fg_logs({"id": b.get("id"), "ip": str(ip), "log_source": b.get("log_source") or "auto",
                                    "count": b.get("count"), "vdom": b.get("vdom")})
             if peer:
                 peer_ip = parse_ip(peer, "Other side IP")
@@ -11104,28 +11104,39 @@ def do_pan_logs(b):
 
 
 FG_LOG_SOURCES = ("disk", "memory", "fortianalyzer")
-# Automatic lookups (the AI assistant and the flow trace) never read the FortiGate's disk log store.
-FG_AUTO_LOG_SOURCES = ("memory", "fortianalyzer")
+# FortiGates differ in where they keep their logs (some only in memory, some only on disk, some on a FortiAnalyzer):
+# 'auto' reads every source at the same time and uses the one that has the entries.
+FG_AUTO_LOG_SOURCES = ("memory", "disk", "fortianalyzer")
 
 
 def fg_auto_logs(fn, b):
-    """Run a FortiGate log reader (do_fg_logs / do_acc) on memory, then FortiAnalyzer: never on disk.
-    The first source that has entries wins; otherwise the first one that answered."""
+    """Run a FortiGate log reader (do_fg_logs / do_acc / do_admin_audit) on memory, disk and FortiAnalyzer at the same
+    time. The first source (in that order) that has entries wins; otherwise the first one that answered."""
     first, errs = None, []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(FG_AUTO_LOG_SOURCES)) as ex:   # both at once
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(FG_AUTO_LOG_SOURCES)) as ex:   # all at once
         got = list(ex.map(lambda src: fn(dict(b, log_source=src)), FG_AUTO_LOG_SOURCES))
-    for src, r in zip(FG_AUTO_LOG_SOURCES, got):   # memory first when it has the entries
+    for src, r in zip(FG_AUTO_LOG_SOURCES, got):
         if r.get("ok"):
             d = r.get("data") or {}
-            if d.get("entries") or d.get("lines") or d.get("timeline"):
+            r = dict(r, log_source=src)
+            if isinstance(r.get("summary"), list):
+                r["summary"] = r["summary"] + ["Log source: %s (memory, disk and FortiAnalyzer were read)." % src]
+            if d.get("entries") or d.get("lines") or d.get("timeline") or d.get("events"):
                 return r
             first = first or r
         else:
             errs.append("%s: %s" % (src, r.get("error")))
     if first:
         return first
-    return {"ok": False, "error": "log query failed on memory and FortiAnalyzer (disk is not used for automatic "
-                                  "lookups). %s" % " | ".join(errs)}
+    return {"ok": False, "error": "log query failed on memory, disk and FortiAnalyzer. %s" % " | ".join(errs)}
+
+
+def fg_src_auto(fn, b):
+    """A FortiGate log request with log_source 'auto' (or none): every source, see fg_auto_logs. Else None."""
+    sess = SESSIONS.get(b.get("id"))
+    if sess and sess["vendor"] == "fortigate" and str(b.get("log_source") or "auto") == "auto":
+        return fg_auto_logs(fn, {k: v for k, v in b.items() if k != "log_source"})
+    return None
 FG_BLOCK_UTM = ("block", "blocked")
 
 
@@ -11134,6 +11145,9 @@ def fg_is_blocked(e):
 
 
 def do_fg_logs(b):
+    auto = fg_src_auto(do_fg_logs, b)   # log source 'auto': memory, disk and FortiAnalyzer
+    if auto is not None:
+        return auto
     sess = SESSIONS.get(b.get("id"))
     if not sess or sess["vendor"] != "fortigate":
         return {"ok": False, "error": "connect a FortiGate first"}
@@ -11572,6 +11586,9 @@ def acc_top(recs, key, sort, drill=None, pred=None, label_key=None, value_key=No
 
 
 def do_acc(b):
+    auto = fg_src_auto(do_acc, b)   # log source 'auto': memory, disk and FortiAnalyzer
+    if auto is not None:
+        return auto
     sess = SESSIONS.get(b.get("id"))
     if not sess or sess["vendor"] not in ("paloalto", "fortigate"):
         return {"ok": False, "error": "connect a Palo Alto firewall or a FortiGate first"}
@@ -11767,6 +11784,9 @@ def fmt_adm_row(r):
 
 
 def do_admin_audit(b):
+    auto = fg_src_auto(do_admin_audit, b)   # log source 'auto': memory, disk and FortiAnalyzer
+    if auto is not None:
+        return auto
     sess = SESSIONS.get(b.get("id"))
     if not sess:
         return {"ok": False, "error": "connect a device first"}
@@ -14616,8 +14636,8 @@ def cf_m_trace(sess, b, t0, ray=None, f5_hint=None, ident=""):
         raise ValueError("the FortiGate chosen for the trace is no longer connected")
     if f5_id and (not f5 or f5["vendor"] != "f5"):
         raise ValueError("the F5 chosen for the trace is no longer connected")
-    fg_src = b.get("fg_source") or "disk"
-    if fg_src not in FG_LOG_SOURCES:
+    fg_src = b.get("fg_source") or "auto"
+    if fg_src != "auto" and fg_src not in FG_LOG_SOURCES:
         raise ValueError("invalid FortiGate log source")
     fg_vdom = pstr(b.get("fg_vdom"), "VDOM")
     origin_override = str(parse_ip(b.get("origin_ip"), "origin IP")) if str(b.get("origin_ip") or "").strip() else ""
@@ -14723,7 +14743,18 @@ def cf_m_trace(sess, b, t0, ray=None, f5_hint=None, ident=""):
         dst = ipaddress.ip_address(origin)
         src_ip = ipaddress.ip_address(f5_ip) if f5_ip and re.match(r"^[0-9a-fA-F:.]+$", f5_ip) else None
         try:
-            got, fn, oldest = fg_trace_logs(fg, fg_src, fg_vdom, dst, src_ip, t_req, window)
+            answered = None   # with 'auto': the first source that has the sessions, else the first that answered
+            for one in (FG_AUTO_LOG_SOURCES if fg_src == "auto" else (fg_src,)):
+                got, fn, oldest = fg_trace_logs(fg, one, fg_vdom, dst, src_ip, t_req, window)
+                if got:
+                    if fg_src == "auto":
+                        fn = fn + ["FortiGate log source: %s." % one]
+                    break
+                if got is not None and answered is None:
+                    answered = (got, fn, oldest)
+            else:
+                if answered:
+                    got, fn, oldest = answered
         except (urllib.error.URLError, OSError) as e:
             got, fn, oldest = None, ["FortiGate request failed: %s" % getattr(e, "reason", e)], None
         notes += fn
@@ -16803,11 +16834,11 @@ a.dl{color:var(--mint);display:inline-block;margin-bottom:8px}
 .fwbcard .fwbcdesc{margin:4px 0 0;font-size:12.5px}.fwbcrow{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}.fwbcrow select{width:auto;min-width:170px;margin:0}.fwbcrow button{width:auto;margin:0}.fwbcsum{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;font-size:13px;color:var(--dim)}.fwbcsum b{color:var(--text);font-size:16px}
 .fwbrow{display:flex;gap:8px;margin:8px 0}.fwbrow input{flex:1;min-width:0}.fwbrow button{width:auto}.fwbfoot{padding:14px 20px 0;font-size:12px}
 #dash{position:fixed;inset:0;z-index:55;background:var(--bg);color:var(--text);overflow:auto;padding-bottom:24px}#dash[hidden]{display:none}
-:is(#dash,#fwbv) .dbar{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--line)}
-:is(#dash,#fwbv) .dbar h2{margin:0;font-size:17px;flex:1 1 220px}:is(#dash,#fwbv) .dmeta{color:var(--dim);font-size:12.5px}
-:is(#dash,#fwbv) .dlbl{display:flex;gap:6px;align-items:center;margin:0;font-size:13px;color:var(--text)}:is(#dash,#fwbv) .dlbl select{width:auto}
-:is(#dash,#fwbv) .dclose{margin-left:0}
-:is(#dash,#fwbv) .dask{background:linear-gradient(135deg,#7C6CFF,#2EE6C5);color:#fff;border:0;font-weight:600}
+:is(#dash,#fwbv,#ftv) .dbar{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--line)}
+:is(#dash,#fwbv,#ftv) .dbar h2{margin:0;font-size:17px;flex:1 1 220px}:is(#dash,#fwbv,#ftv) .dmeta{color:var(--dim);font-size:12.5px}
+:is(#dash,#fwbv,#ftv) .dlbl{display:flex;gap:6px;align-items:center;margin:0;font-size:13px;color:var(--text)}:is(#dash,#fwbv,#ftv) .dlbl select{width:auto}
+:is(#dash,#fwbv,#ftv) .dclose{margin-left:0}
+:is(#dash,#fwbv,#ftv) .dask{background:linear-gradient(135deg,#7C6CFF,#2EE6C5);color:#fff;border:0;font-weight:600}
 #ai_src{display:flex;gap:8px;align-items:center;padding:6px 14px;font-size:12px;background:#eef0ff;color:#3b3486;border-bottom:1px solid #dcdcf5}#ai_src[hidden]{display:none}
 #ai_src b{flex:1}#ai_src button{border:0;background:none;color:inherit;cursor:pointer;font-size:13px;padding:0 2px;margin:0;width:auto}
 :is(#dash,#fwbv) .dsum{display:flex;flex-wrap:wrap;gap:10px;padding:16px 20px 0}
@@ -18032,7 +18063,7 @@ function renderAppsec(){const box=$("#appsec");box.innerHTML="";const d=dev();if
   h+='<div data-it="logs"><div class="grp">Traffic log search (is this IP being blocked?)</div><div class="row3">'+fld("fl_ip","IP or subnet (src or dst; optional with an action)","203.0.113.7 or 10.2.64.0/24")+
   fld("fl_dst","Destination IP or subnet (optional)","198.51.100.0/24")+
   sel("fl_dtype","Destination is",["either","normal destination","DNAT (translated) destination"],"either")+
-  sel("fl_src","Log source",["disk","memory","fortianalyzer"],"disk")+fld("fl_n","Max rows per direction (up to 1500)","1500","1500")+wsel("fl_w")+
+  sel("fl_src","Log source",["auto","memory","disk","fortianalyzer"],"auto")+fld("fl_n","Max rows per direction (up to 1500)","1500","1500")+wsel("fl_w")+
   sel("fl_blocked","Action",["all entries","blocked only","allowed only","accept","deny","close","timeout","server-rst","client-rst","ip-conn","dns"],"blocked only")+fld("fl_vdom","VDOM (optional)","root")+
   '</div><div style="margin-top:8px"><button class="primary" onclick="fgLogs()">Search traffic logs</button></div></div>'}
  if(v==="f5")h+='<div data-it="syncrev"><div class="grp">Config sync · changes made here and whether the peer has them</div><div class="row3">'+
@@ -18045,7 +18076,7 @@ function renderAppsec(){const box=$("#appsec");box.innerHTML="";const d=dev();if
  h+='<div data-it="audit"><div class="grp">Admin audit · who logged in and what they did</div><div class="row3">'+fld("au_user","Admin user name (optional: empty = all admins)","all admins")+
   fld("au_act","Action contains (optional)","delete, edit, login")+fld("au_word","Contains word (optional, any column)","pool, IP, object")+fld("au_n","Max rows","100","100")+
   (v==="paloalto"?sel("au_period","Time range",["last-15-minutes","last-hour","last-6-hrs","last-12-hrs","last-24-hrs","last-7-days","last-30-days"],"last-24-hrs"):"")+
-  (v==="fortigate"?sel("au_src","Log source",["disk","memory","fortianalyzer"],"disk")+fld("au_vdom","VDOM (optional)","root"):"")+
+  (v==="fortigate"?sel("au_src","Log source",["auto","memory","disk","fortianalyzer"],"auto")+fld("au_vdom","VDOM (optional)","root"):"")+
   (v!=="paloalto"?wsel("au_w"):"")+
   '</div><div style="margin-top:8px"><button class="primary" onclick="adminAudit()">Search admin activity</button></div></div>';
  box.innerHTML=h+'</div>'}
@@ -18323,7 +18354,7 @@ function renderAcc(){const box=$("#acc");box.innerHTML="";const d=dev();if(!d||(
  box.innerHTML='<div class="card"><h3>ACC · Application Command Center · read-only, from the logs</h3><div class="row3">'+
   sel("acc_period","Time range",["last-15-minutes","last-hour","last-6-hrs","last-12-hrs","last-24-hrs","last-7-days"],"last-hour")+
   sel("acc_sort","Rank network lists by",["bytes","sessions"],"bytes")+fld("acc_scan","Log entries to read per log type","5000","5000")+
-  (pan?"":sel("acc_src","Log source",["disk","memory","fortianalyzer"],"disk")+fld("acc_vdom","VDOM (optional)","root"))+
+  (pan?"":sel("acc_src","Log source",["auto","memory","disk","fortianalyzer"],"auto")+fld("acc_vdom","VDOM (optional)","root"))+
   '</div><div class="grp">Global filters (optional · click any entry in the dashboard to add one)</div><div class="row3">'+
   ACC_F.map(([k,pl,fl,ph])=>fld("acc_f_"+k,pan?pl:fl,ph)).join("")+
   '</div><div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="primary" onclick="accRun()">Run ACC</button><button onclick="accClear()">Clear filters &amp; run</button></div>'+
