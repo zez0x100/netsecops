@@ -8291,6 +8291,20 @@ def flow_log_order(src, dst, sids, explain=None, pre=None):
         if a and len(a) > 2 and a[2] and owner.get(a[2]) not in (None, k):
             edges.add((owner[a[2]], k))   # the return route of k goes back through that firewall: it comes before k
             why.setdefault((owner[a[2]], k), "%s's next hop back to %s (%s) is an interface of %s" % (nm(k), src, a[2], nm(owner[a[2]])))
+    # two firewalls behind the same router: k's next hop towards dst is j's next hop back to src (k -> router -> j)
+    # (only when the two are not linked the other way round too: two firewalls with the same default gateway are not)
+    nh = lambda r: r[2] if r and not r[1] and len(r) > 2 and flow_is_ip(r[2]) else ""
+    shared = {}
+    for k, s_ in devs:
+        to_d = nh(flow_route(s_, dst, cache))
+        for j, t_ in devs:
+            if j != k and to_d and to_d == nh(flow_route(t_, src, cache)):
+                shared[(k, j)] = to_d
+    for (k, j), r_ in shared.items():
+        if (j, k) not in shared and (k, j) not in edges and (j, k) not in edges:
+            edges.add((k, j))
+            why.setdefault((k, j), "%s's next hop to %s and %s's next hop back to %s are the same router (%s)" % (
+                nm(k), dst, nm(j), src, r_))
     edges = {(x, y) for x, y in edges if (y, x) not in edges}
     pos = {k: i for i, k in enumerate(smap)}
     indeg = {k: sum(1 for _, y in edges if y == k) for k in smap}
