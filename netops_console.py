@@ -8702,6 +8702,32 @@ def do_flow_trace(b):
     for nd in [x for x in nodes if x["vendor"] != "nat" and x["hops"]
                and all(h["result"].startswith("NOT CHECKED") for h in x["hops"])]:
         nodes.remove(nd)
+    # Firewalls next to each other that see the same source -> destination: in path order from their routing tables
+    # (the same order as the portal); Cloudflare, F5 and NAT steps keep their place, so no reordering across a NAT.
+    leg_of = lambda nd: (nd["sees"][0]["src"], nd["sees"][0]["dst"]) if nd["vendor"] in ("paloalto", "fortigate") \
+        and nd["sees"] and nd["sees"][0].get("src") and nd["sees"][0].get("dst") else None
+    i = 0
+    while i < len(nodes):
+        j = i
+        while j + 1 < len(nodes) and leg_of(nodes[i]) and leg_of(nodes[j + 1]) == leg_of(nodes[i]):
+            j += 1
+        if j > i:
+            run = nodes[i:j + 1]
+            a, z = leg_of(run[0])
+            own = owners_of_ips()
+            ips = {k: [ip for ip, o in own.items() if o == k] for k in (nd["sid"] for nd in run)}
+            try:
+                order, complete = flow_log_order(a, z, [nd["sid"] for nd in run],
+                                                 pre={"src": a, "dst": z, "cache": rcache, "ips": ips})
+            except Exception:   # noqa: BLE001 - keep the order found
+                order, complete = [nd["sid"] for nd in run], True
+            by_sid = {nd["sid"]: nd for nd in run}
+            if sorted(order) == sorted(by_sid):
+                nodes[i:j + 1] = [by_sid[k] for k in order]
+                if not complete:
+                    notes.append("Firewall order %s: from their routing tables; some links between them were not found."
+                                 % " -> ".join(str(by_sid[k]["sess"].get("name") or by_sid[k]["sess"]["host"]) for k in order))
+        i = j + 1
     for i, nd in enumerate(nodes):
         for h in nd["hops"]:
             h["order"], h["layer"] = i, "%d %s · %s" % (i + 1, FLOW_ROLE[nd["vendor"]], FLOW_VNAME[nd["vendor"]])
