@@ -8677,17 +8677,43 @@ def do_flow_trace(b):
     # 3. Load balancer: the F5 that has the virtual server; pool members and the source address (SNAT) it uses.
     L3, f5out = L2, []
     if (L2 or host) and by("f5"):
-        nxt = []
+        nxt, f5hit = [], []
         for (k, s_), (h, out) in zip(by("f5"), each("f5", lambda k, s: flow_trace_f5(s, k, L2, src, host, within, logs, proxied))):
-            out = out or []
-            hit = any(l["via"].startswith("F5 ") for l in out)
-            waf = any(x["check"].startswith("WAF") and x["details"] for x in h)
-            failed = any(x["result"].startswith("NOT CHECKED") for x in h)
-            if hit or waf or failed:
-                place(k, s_, "f5", L2, [x for x in h if not (hit and x["result"].startswith("no virtual server listens"))])
-                mine = [l for l in out if l["via"].startswith("F5 ")]
-                nxt += mine
-                f5out.append((k, mine))
+            mine = [l for l in out or [] if l["via"].startswith("F5 ")]
+            # On the path only with evidence for THIS flow: a virtual server for the destination, or WAF requests for
+            # the hostname given. Without a hostname the WAF log holds the client's requests to any application.
+            waf = bool(host) and any(x["check"].startswith("WAF") and x["details"] for x in h)
+            nc_ = [x["result"] for x in h if x["result"].startswith("NOT CHECKED")]
+            if mine or waf:
+                f5hit.append((k, s_, h, mine))
+            elif nc_:
+                hide(k, "could not be checked, so its place on the path is unknown: %s" % nc_[0][:160])
+            else:
+                hide(k, "no virtual server for %s" % (", ".join(flow_to(l) for l in L2[:3]) or host))
+        # An HA pair: both units carry the same virtual servers, but the traffic goes through the active unit only.
+        if len(f5hit) > 1:
+            def ha_of(x):
+                try:
+                    return f5_ha_state(x[1])
+                except Exception:   # noqa: BLE001 - unknown: the unit is kept
+                    return ""
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(f5hit))) as ex:
+                ha = dict(zip([x[0] for x in f5hit], ex.map(ha_of, f5hit)))
+            grp = collections.defaultdict(list)
+            for x in f5hit:
+                grp[frozenset(l["via"] for l in x[3]) or ("waf", host)].append(x)
+            for g in grp.values():
+                act = [x for x in g if ha.get(x[0]) == "ACTIVE"]
+                if len(g) > 1 and act:
+                    for x in g:
+                        if x not in act:
+                            f5hit.remove(x)
+                            hide(x[0], "%s unit of an HA pair: the traffic goes through the active unit %s" % (
+                                (ha.get(x[0]) or "standby").lower(), nm(act[0][0])))
+        for k, s_, h, mine in f5hit:
+            place(k, s_, "f5", L2, [x for x in h if not (mine and x["result"].startswith("no virtual server listens"))])
+            nxt += mine
+            f5out.append((k, mine))
         if nxt:
             L3 = flow_dedupe(nxt)
     # 4. Firewalls between the F5 and the servers (a DC firewall), from the F5's routes and the servers' subnets.
@@ -8725,6 +8751,15 @@ def do_flow_trace(b):
     for nd in [x for x in nodes if x["vendor"] != "nat" and x["hops"]
                and all(h["result"].startswith("NOT CHECKED") for h in x["hops"])]:
         nodes.remove(nd)
+        hide(nd["sid"], "did not answer, so its place on the path is unknown: %s" % nd["hops"][0]["result"][:160])
+    # Every connected device that is not drawn is listed with the reason, so it is clear that it was checked.
+    listed = {o["device"] for o in others}
+    for k, s_ in sess:
+        if placed(k) or str(s_.get("name") or s_["host"]) in listed:
+            continue
+        why = hidden.get(k) or ("not on this path: no destination NAT for it, its routes do not put it between the source "
+                                "and the destination%s" % (", and its traffic log does not show the flow" if logs else ""))
+        others.append({"device": s_.get("name") or s_["host"], "vendor": s_["vendor"], "seen": False, "result": why})
     # Firewalls next to each other that see the same source -> destination: in path order from their routing tables
     # (the same order as the portal); Cloudflare, F5 and NAT steps keep their place, so no reordering across a NAT.
     leg_of = lambda nd: (nd["sees"][0]["src"], nd["sees"][0]["dst"]) if nd["vendor"] in ("paloalto", "fortigate") \
@@ -11102,7 +11137,8 @@ def do_pan_logs(b):
         job = (root.findtext(".//job") or "").strip() if root is not None else ""
         if not job:
             raise ValueError("log query was rejected (does the API admin role have log access?)")
-        deadline, waits = time.time() + 60, [0.25, 0.5]   # a small query is often done within a second
+        # a small query is often done within a second: polled every 0.3 s for the first 3 s, then every second
+        deadline, waits = time.time() + 60, [0.25] + [0.3] * 9
         while True:
             time.sleep(waits.pop(0) if waits else 1)
             r = pan_xml(sess, {"type": "log", "action": "get", "job-id": job})
@@ -11172,21 +11208,75 @@ FG_LOG_SOURCES = ("disk", "memory", "fortianalyzer")
 FG_AUTO_LOG_SOURCES = ("memory", "disk", "fortianalyzer")
 
 
+def pool_stop(ex):
+    """Stop a thread pool without waiting: queued work is dropped, running work finishes in the background."""
+    try:
+        ex.shutdown(wait=False, cancel_futures=True)
+    except TypeError:   # Python 3.8: no cancel_futures
+        ex.shutdown(wait=False)
+
+
+FG_LOG_PREF = {}       # (FortiGate host, VDOM) -> the log source that last had entries: read alone first next time
+FG_AUTO_GRACE = 0.2    # s: once a source has entries, a source earlier in the order still running gets this long
+
+
 def fg_auto_logs(fn, b):
-    """Run a FortiGate log reader (do_fg_logs / do_acc / do_admin_audit) on memory, disk and FortiAnalyzer at the same
-    time. The first source (in that order) that has entries wins; otherwise the first one that answered."""
+    """Run a FortiGate log reader (do_fg_logs / do_acc / do_admin_audit) with the log source chosen automatically.
+    The source that had entries last time on this FortiGate is read alone first. If it has none (or fails), memory,
+    disk and FortiAnalyzer are read at the same time and the first that has entries answers at once (memory, then
+    disk, then FortiAnalyzer when they answer together), without waiting for a slow or broken source.
+    Otherwise the first one (in that order) that answered."""
+    with LOCK:
+        s_ = SESSIONS.get(b.get("id")) or {}
+    key = (str(s_.get("host") or b.get("id") or ""), str(b.get("vdom") or ""))
+    has = lambda r: bool(r.get("ok")) and any((r.get("data") or {}).get(k) for k in ("entries", "lines", "timeline", "events"))
+
+    def run(src):
+        try:
+            return fn(dict(b, log_source=src))
+        except Exception as e:   # noqa: BLE001 - one source failing must not stop the others
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+    def tag(src, r, how):
+        r = dict(r, log_source=src)
+        if isinstance(r.get("summary"), list):
+            r["summary"] = r["summary"] + ["Log source: %s (%s)." % (src, how)]
+        return r
+
+    got = {}
+    pref = FG_LOG_PREF.get(key)
+    if pref in FG_AUTO_LOG_SOURCES:
+        got[pref] = run(pref)
+        if has(got[pref]):
+            return tag(pref, got[pref], "it had the entries last time on this FortiGate; memory, disk and "
+                                        "FortiAnalyzer are all read when it has none")
+    order = FG_AUTO_LOG_SOURCES.index
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(FG_AUTO_LOG_SOURCES))
+    try:
+        futs = {ex.submit(run, src): src for src in FG_AUTO_LOG_SOURCES if src not in got}   # all at once
+        pending = set(futs)
+        while pending:
+            done, pending = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for f in done:
+                got[futs[f]] = f.result()
+            hit = sorted((src for src in got if has(got[src])), key=order)
+            if not hit:
+                continue
+            earlier = [f for f in pending if order(futs[f]) < order(hit[0])]
+            if earlier:   # a source earlier in the order gets a moment: when both answer together, memory wins
+                done, _ = concurrent.futures.wait(earlier, timeout=FG_AUTO_GRACE)
+                for f in done:
+                    got[futs[f]] = f.result()
+                hit = sorted((src for src in got if has(got[src])), key=order)
+            FG_LOG_PREF[key] = hit[0]
+            return tag(hit[0], got[hit[0]], "memory, disk and FortiAnalyzer were read; the first with entries answered")
+    finally:
+        pool_stop(ex)   # a slow source is not waited for
     first, errs = None, []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(FG_AUTO_LOG_SOURCES)) as ex:   # all at once
-        got = list(ex.map(lambda src: fn(dict(b, log_source=src)), FG_AUTO_LOG_SOURCES))
-    for src, r in zip(FG_AUTO_LOG_SOURCES, got):
+    for src in FG_AUTO_LOG_SOURCES:
+        r = got.get(src) or {"ok": False, "error": "no answer"}
         if r.get("ok"):
-            d = r.get("data") or {}
-            r = dict(r, log_source=src)
-            if isinstance(r.get("summary"), list):
-                r["summary"] = r["summary"] + ["Log source: %s (memory, disk and FortiAnalyzer were read)." % src]
-            if d.get("entries") or d.get("lines") or d.get("timeline") or d.get("events"):
-                return r
-            first = first or r
+            first = first or tag(src, r, "memory, disk and FortiAnalyzer were read")
         else:
             errs.append("%s: %s" % (src, r.get("error")))
     if first:
@@ -15824,10 +15914,10 @@ def llm_fanout(name, a, mine):
             "error": "" if good else "failed on every %s" % vn, "_runs": runs, "_fanout": True}
 
 
-def policy_check_logs(k, s, src, dst, within, port=""):
-    """Traffic log of one firewall for src -> dst (on that port when given) -> {ok, error, ms, entries: [{time, port,
-    action, rule, blocked, end}]}."""
-    q = {"id": k, "ip": src, "dest_ip": dst, "count": "100"}
+def policy_check_logs(k, s, src, dst, within, port="", rows=100):
+    """Traffic log of one firewall for src -> dst (on that port when given), the newest `rows` entries ->
+    {ok, error, ms, entries: [{time, port, action, rule, blocked, end}]}."""
+    q = {"id": k, "ip": src, "dest_ip": dst, "count": str(rows)}
     if port:
         q["dest_port"] = str(port)
     t0 = time.time()
@@ -15865,11 +15955,16 @@ def policy_check_logs(k, s, src, dst, within, port=""):
     return {"ok": True, "entries": out, "ms": ms}
 
 
-def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
+FLOW_LOG_LIMIT = 20   # s: a firewall whose log search takes longer is shown as not answering; the others are shown
+
+
+def flow_log_scan(src, dst, port="", within="last 24 hours", device="", rows=100, limit=None):
     """The traffic log of every connected firewall (or the one named) for src -> dst, in parallel ->
     {port, port_from_logs, within, firewalls: [{sid, device, vendor, ok, error, sessions, allowed, blocked, newest,
     newest_blocked, allowed_rules, blocked_rules, allowed_ended, blocked_why}]}.
-    With no port, the most frequent port in the logs is used. The newest session on a firewall says what happens now."""
+    With no port, the most frequent port in the logs is used. The newest session on a firewall says what happens now.
+    rows: the newest log entries read per firewall. A firewall that does not answer within `limit` seconds
+    (FLOW_LOG_LIMIT) is shown as not readable ("timeout": True), so one slow firewall does not hold up the answer."""
     want = str(device or "").strip().lower()
     with LOCK:
         fws = [(k, s) for k, s in SESSIONS.items() if s["vendor"] in ("paloalto", "fortigate")]
@@ -15877,8 +15972,23 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
         fws = [(k, s) for k, s in fws if want in str(s.get("name") or "").lower() or want == s["host"].lower()]
     if not fws:
         raise ValueError("no connected firewall%s: connect the Palo Alto / FortiGate first" % (" matches '%s'" % want if want else ""))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(fws))) as ex:
-        logs = list(ex.map(lambda x: policy_check_logs(x[0], x[1], src, dst, within, port), fws))
+    limit = FLOW_LOG_LIMIT if limit is None else limit
+
+    def one(x):
+        try:
+            return policy_check_logs(x[0], x[1], src, dst, within, port, rows)
+        except Exception as e:   # noqa: BLE001 - an unexpected reply from one firewall must not stop the others
+            return {"ok": False, "error": "unexpected reply: %s: %s" % (type(e).__name__, e), "entries": [], "ms": 0}
+
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(fws)))
+    try:
+        futs = [ex.submit(one, x) for x in fws]
+        concurrent.futures.wait(futs, timeout=limit)
+        logs = [f.result() if f.done() else
+                {"ok": False, "timeout": True, "entries": [], "ms": int(limit * 1000),
+                 "error": "the log search did not answer within %d s" % limit} for f in futs]
+    finally:
+        pool_stop(ex)   # a slow firewall finishes in the background, unread
     port_from_logs = ""
     if not port:
         ports = collections.Counter(e["port"] for L in logs for e in L["entries"] if e["port"] not in ("", "0"))
@@ -15890,6 +16000,8 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
         ent = [e for e in L["entries"] if not port or e["port"] == str(port)]
         f = {"sid": k, "device": str(s.get("name") or s["host"]), "vendor": s["vendor"], "ok": L["ok"],
              "error": L.get("error", ""), "sessions": len(ent), "ms": L.get("ms", 0)}
+        if L.get("timeout"):
+            f["timeout"] = True
         if ent:
             ok_, bad = [e for e in ent if not e["blocked"]], [e for e in ent if e["blocked"]]
             rules = lambda es: [r for r, _ in collections.Counter(e["rule"] for e in es if e["rule"]).most_common(3)]
@@ -17953,7 +18065,7 @@ function renderOut(){const box=$("#pretty");box.textContent="";if(!last)return;
  {const bb=boardBackNode();if(bb)box.appendChild(bb)}
  if(last.error){box.appendChild(mk("div","bad",last.error));return}
  if(last.path&&Array.isArray(last.path.stages))box.appendChild(flowDiagram(last.path));
- if(last.path&&Array.isArray(last.path.others)&&last.path.others.length){const o=mk("div","ftoth");o.appendChild(mk("b",null,"Other firewalls checked (not on this path)"));
+ if(last.path&&Array.isArray(last.path.others)&&last.path.others.length){const o=mk("div","ftoth");o.appendChild(mk("b",null,"Other devices checked (not on this path)"));
   last.path.others.forEach(x=>{const r=mk("div");r.appendChild(mk("span","ftod",x.device));r.appendChild(document.createTextNode(" · "+x.result));o.appendChild(r)});box.appendChild(o)}
  box.classList.toggle("tall",!!(last.dashboard||last.secdash||last.swins||last.charts||last.acc||last.tiles||last.bars));
  if(Array.isArray(last.tiles)&&last.tiles.length)box.appendChild(tilesNode(last.tiles));
