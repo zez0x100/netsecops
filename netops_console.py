@@ -15858,7 +15858,7 @@ def policy_check_logs(k, s, src, dst, within, port=""):
         if not ip_matches(e.get("destination_ip"), want) and e.get("dnat_ip") and ip_matches(e.get("dnat_ip"), want):
             p = str(e.get("dnat_port") or p)
         out.append({"time": str(e.get("time") or e.get("date_time") or ""),
-                    "port": p, "port_addressed": p_addr,
+                    "src": str(e.get("source_ip") or ""), "port": p, "port_addressed": p_addr,
                     "action": str(e.get("action") or e.get("result") or ""),
                     "rule": str(e.get("rule") or e.get("policy") or ""), "blocked": blk, "end": end,
                     "fw_action": fw_act, "end_code": code})
@@ -15897,7 +15897,7 @@ def flow_log_scan(src, dst, port="", within="last 24 hours", device=""):
             tally = lambda es, k: ", ".join(("%s (%d)" % (t, n)) for t, n in collections.Counter(
                 e.get(k) or "n/a" for e in es).most_common(3))
             # the newest sessions one by one: time, the port, what the firewall did, how the session ended
-            recent = lambda es: [{"time": e["time"], "port": e["port"],
+            recent = lambda es: [{"time": e["time"], "src": e.get("src", ""), "port": e["port"],
                                   "via_port": e.get("port_addressed") if e.get("port_addressed") not in ("", e["port"]) else "",
                                   "action": e.get("fw_action", ""), "code": e.get("end_code", "")} for e in es[:10]]
             n0 = ent[0]
