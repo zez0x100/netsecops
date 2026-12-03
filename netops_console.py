@@ -8398,20 +8398,39 @@ def flow_logs_seen(sess, sid, leg, within):
     return bool((r.get("data") or {}).get("entries"))
 
 
+def flow_net_host(v, label):
+    """An IP, or a subnet in CIDR form -> (the address tested, the subnet text or "").
+    A subnet is tested with its first host address (10.2.64.0/24 -> 10.2.64.1): the policy and route lookups take one
+    address; a /32 (/128) is the address itself."""
+    x = parse_ip_or_net(v, label)
+    if isinstance(x, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+        if x.num_addresses == 1:
+            return str(x.network_address), ""
+        return str(next(iter(x.hosts()), x.network_address)), str(x)
+    return str(x), ""
+
+
 def do_flow_trace(b):
     t0 = time.time()
-    src = str(b.get("src") or "").strip()
+    src, src_net = str(b.get("src") or "").strip(), ""
     if src:
-        src = str(parse_ip(src, "Source IP"))
+        src, src_net = flow_net_host(src, "Source IP")
     dst = str(b.get("dst") or "").strip().lower().rstrip(".")
     if not dst:
-        raise ValueError("enter the destination: an IP address or a hostname")
+        raise ValueError("enter the destination: an IP address, a subnet or a hostname")
+    dst_net = ""
     try:
         dst_ip, host = str(ipaddress.ip_address(dst)), ""
     except ValueError:
-        if not re.match(r"^[a-z0-9_\-]+(\.[a-z0-9_\-]+)+$", dst):
-            raise ValueError("the destination must be an IP address or a hostname such as shop.example.com")
-        dst_ip, host = "", dst
+        if "/" in dst:
+            (dst_ip, dst_net), host = flow_net_host(dst, "Destination IP"), ""
+            if not dst_net:
+                dst = dst_ip
+        else:
+            if not re.match(r"^[a-z0-9_\-]+(\.[a-z0-9_\-]+)+$", dst):
+                raise ValueError("the destination must be an IP address, a subnet (10.5.1.0/24) or a hostname such as "
+                                 "shop.example.com")
+            dst_ip, host = "", dst
     port = str(num(b.get("port"), 1, 65535, None, "port")) if str(b.get("port") or "").strip() else ""
     proto = pstr(b.get("proto"), "protocol").lower() or "tcp"
     within = str(b.get("within") or "last 24 hours").strip().lower()
@@ -8459,6 +8478,10 @@ def do_flow_trace(b):
             hidden[sid] = reason
 
     hops, notes = [], []
+    for net_, ip_, what in ((src_net, src, "source"), (dst_net, dst_ip, "destination")):
+        if net_:
+            notes.append("The %s %s is a subnet: it was tested as %s, its first host address. The policies and routes "
+                         "found are for that address; to test another one, enter it instead." % (what, net_, ip_))
     legs = [flow_leg(src, dst_ip, port, "destination entered")] if dst_ip else []
     # 1. Cloudflare, only for a hostname or a Cloudflare address: the origin IP from DNS; when proxied, the next
     #    devices see a Cloudflare edge address as source.
@@ -8766,10 +8789,10 @@ def do_flow_trace(b):
                        # for end users (the portal): the reasons without policy / rule names or addresses
                        "why_public": [h["reason_pub"] for h in hs if h.get("reason_pub")][:4],
                        "blocked_public": next((h.get("reason_pub", "") for h in hs if h["state"] == "bad"), "")})
-    path = {"client": src or "client", "target": dst + (":" + port if port else ""), "proto": proto, "stages": stages,
+    path = {"client": src_net or src or "client", "target": dst + (":" + port if port else ""), "proto": proto, "stages": stages,
             "servers": [flow_to(l) for l in legs[:3]], "verdict": verdict["kind"], "others": others}
     return {"ok": True, "status": 200, "ms": int((time.time() - t0) * 1000), "path": path,
-            "request": "flow trace %s -> %s%s/%s on %d device(s)" % (src or "?", dst, ":" + port if port else "", proto, len(sess)),
+            "request": "flow trace %s -> %s%s/%s on %d device(s)" % (src_net or src or "?", dst, ":" + port if port else "", proto, len(sess)),
             "verdict": verdict, "summary": summary + notes,
             "data": {"hops": [dict({k: h[k] for k in ("layer", "device", "check", "result")}, reason=h.get("reason", ""),
                                    details=h["details"], state={"bad": "blocked", "warn": "unclear"}.get(h["state"], h["state"]))
@@ -17409,7 +17432,7 @@ document.addEventListener("keydown",e=>{if(e.key==="Escape"&&ftOpen&&!e._ai&&$("
 function renderFlow(){const box=$("#flowtrace"),ok=devices.some(d=>["f5","paloalto","fortigate","cloudflare"].includes(d.vendor));
  $("#flowbtn").hidden=!ok;if(!ok){if(ftOpen)ftToggle(false);box.innerHTML="";return}
  if(!$("#ft_dst")){box.innerHTML='<div class="card"><h3>Trace a flow</h3><div class="row3">'+
-  fld("ft_src","Source / client IP","203.0.113.5")+fld("ft_dst","Destination IP or hostname","shop.example.com or 10.5.1.20")+
+  fld("ft_src","Source / client IP or subnet","203.0.113.5 or 10.0.1.0/24")+fld("ft_dst","Destination IP, subnet or hostname","shop.example.com or 10.5.1.20")+
   fld("ft_port","Destination port (optional)","443")+
   '<div><label>Protocol</label><select id="ft_proto"><option>tcp</option><option>udp</option><option>icmp</option></select></div>'+
   '<div><label>Events / logs time range</label><select id="ft_within"><option>last 15 minutes</option><option>last hour</option><option>last 6 hours</option><option>last 12 hours</option><option selected>last 24 hours</option></select></div></div>'+
